@@ -14,17 +14,14 @@ import com.babel.domain.game.CapturePace
 import com.babel.domain.game.ChangedBand
 import com.babel.domain.game.GameElements
 import com.babel.domain.game.GameFrameLook
-import com.babel.domain.game.GameFrameLook.ACTIVE_CONTRAST
 import com.babel.domain.game.GameFrameLook.GRID_COLUMNS
 import com.babel.domain.game.GameFrameLook.GRID_ROWS
 import com.babel.domain.game.GameFrameLook.STILL_LOOK_LUMA
-import com.babel.domain.game.GameFrameLook.contrastOf
 import com.babel.domain.game.GameFrameLook.covers
 import com.babel.domain.game.GameFrameLook.dimmed
 import com.babel.domain.game.GameFrameLook.foundAt
 import com.babel.domain.game.GameFrameLook.frontLayer
 import com.babel.domain.game.GameFrameLook.inked
-import com.babel.domain.game.GameFrameLook.largestDifference
 import com.babel.domain.game.GameFrameLook.lookDifference
 import com.babel.domain.game.GameFrameLook.lumaGridOf
 import com.babel.domain.game.GameFrameLook.replaced
@@ -50,14 +47,14 @@ import com.babel.domain.game.GameLineStyle.colouredMarkInside
 import com.babel.domain.game.GameLineStyle.sameRow
 import com.babel.domain.game.GameLineStyle.typeHeight
 import com.babel.domain.game.GamePanelSampler.BAND_MARGIN_CELLS
-import com.babel.domain.game.GamePanelSampler.REGION_GAP_CELLS
 import com.babel.domain.game.GamePanelSampler.backdropError
 import com.babel.domain.game.GamePanelSampler.backdropOf
 import com.babel.domain.game.GamePanelSampler.changedBoxes
 import com.babel.domain.game.GamePanelSampler.onItsPanel
 import com.babel.domain.game.GamePanelSampler.panelAround
-import com.babel.domain.game.GamePanelSampler.panelsOf
 import com.babel.domain.game.GamePanelSampler.repainted
+import com.babel.domain.game.GameSceneSession
+import com.babel.domain.game.GameSceneSession.Companion.otherWords
 import com.babel.domain.game.GameStyleMemory
 import com.babel.domain.game.GameStyleMemory.Companion.SAME_TYPE_RATIO
 import com.babel.domain.game.GameTextFilter
@@ -68,7 +65,6 @@ import com.babel.domain.game.RawSymbol
 import com.babel.domain.game.SmallFrame
 import com.babel.domain.game.StableLines
 import com.babel.domain.game.ThermalLevel
-import com.babel.domain.vision.JapaneseScript
 import com.babel.platform.screen.ScreenFrameSource
 import com.babel.platform.screen.TapForwarder
 import com.google.mlkit.vision.common.InputImage
@@ -81,10 +77,10 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
@@ -122,31 +118,9 @@ class GameTextSource @Inject constructor(
 
     private val lock = Mutex()
     private var lines = StableLines()
-    private var otherScript: Boolean? = null
-    private var latinVotes = 0.0
-
-    /**
-     * Kana seen lately: a game written in Japanese. Its kanji-only names —
-     * 「風紀委員会」 — are then Japanese too, and are translated rather than
-     * taken for Chinese already in the reader's language.
-     */
-    private var kanaVotes = 0.0
 
     /** The game the last reading was of; see [read]. */
     private var lastPackage: String? = null
-    private var otherVotes = 0.0
-    private var lastSelected: List<GameLine> = emptyList()
-
-    /** A chat's senders seen lately; see [GameLayout.repeatedNames]. */
-    private val senders = LinkedHashSet<String>()
-
-    /** A chat's columns seen lately, and when; see [GameLayout.ChatColumn]. */
-    private val chatColumns = mutableListOf<Pair<GameLayout.ChatColumn, Long>>()
-
-    /** Where a conversation has been lately, and when; see [GameLayout.conversationPlaces]. */
-    private val conversation = mutableListOf<Pair<TextBounds, Long>>()
-    private var speakerSpots: List<TextBounds> = emptyList()
-
 
     /**
      * Bumped when the screen is cleared. A conversation's lines share one, so
@@ -176,9 +150,6 @@ class GameTextSource @Inject constructor(
     /** The grid the last read frame was compared on, and what was read from it. */
     private var lastGrid: IntArray? = null
     private var lastLines: List<GameLine> = emptyList()
-
-    /** What each line of [lastLines] looked like, for [keepUnchanged]. */
-    private var lastLooks: Map<GameLine, IntArray> = emptyMap()
 
     override suspend fun read(
         windowId: Int,
@@ -285,16 +256,11 @@ class GameTextSource @Inject constructor(
      */
     internal var inspect: ((read: List<GameLine>, kept: List<GameLine>, dialogue: Set<GameLine>, speakers: Set<GameLine>, why: Map<GameLine, String>) -> Unit)? = null
 
-    /** Grid cells of moving art, until when; see [readOne]. */
-    private val artUntil = LongArray(GRID_COLUMNS * GRID_ROWS)
     private var lastWholeAt = 0L
 
     /** A line of dialogue was typing out on the last picture read; see [readOne]. */
     private var typedLately = false
     private var typingSince = 0L
-    private var readParts: List<IntArray> = emptyList()
-    private var lastGridBefore: IntArray? = null
-    private var linesBefore: List<GameLine> = emptyList()
 
     /**
      * What game mode spent in the last minute, logged once a minute: the
@@ -361,6 +327,7 @@ class GameTextSource @Inject constructor(
 
     private val styleMemory = GameStyleMemory()
     private val refiner = GameLineRefiner()
+    private val scene = GameSceneSession()
 
     /** Whether the recogniser is at work on a picture; see [read]. */
     @Volatile
@@ -385,7 +352,7 @@ class GameTextSource @Inject constructor(
         val pixels = BitmapFramePixels(frame)
         val grid = gridOf(frame)
         // Moving art where nothing was read lately is left alone between
-        // whole readings ([artUntil]): the home screen behind a chat animates
+        // whole readings (`artUntil`): the home screen behind a chat animates
         // in six places, and each was read again, frame after frame, for
         // nothing — reading them took longer than reading the frame whole.
         val nowMs = System.currentTimeMillis()
@@ -396,23 +363,23 @@ class GameTextSource @Inject constructor(
         // reading before, and the line settled as three pieces with 「クロ」
         // untranslated between them.
         val wholeDue = nowMs - lastWholeAt >= wholeEvery || typedLately
-        val seen = if (wholeDue) grid else lastGrid?.let { before -> IntArray(grid.size) { if (artUntil[it] > nowMs) before[it] else grid[it] } } ?: grid
+        val seen = scene.seenGrid(grid, lastGrid, wholeDue, nowMs)
         // A whole reading when one is due, changed or not: a reading taken
         // while a screen slid in — the title's box taking in the back button,
         // read as lettering on art — was otherwise offered again on every
         // still frame after, and the page's title was never translated.
         val band = if (wholeDue && lastGrid != null) ChangedBand.Rows(0, GRID_ROWS - 1) else ChangedBand.of(lastGrid, seen, GRID_COLUMNS)
-        lastGridBefore = lastGrid
-        linesBefore = lastLines
+        val lastGridBefore = lastGrid
+        val linesBefore = lastLines
         // A cut or a fade moves the whole picture a long way; an animated
         // character only moves part of it a little. Most frames of a story
         // scene are read whole for the second reason, so extent alone would
         // call every frame a new scene.
         val sceneChanged = sceneChanged(lastGrid, grid)
 
-
         val read: List<GameLine>
         val how: String
+        var readParts: List<IntArray> = emptyList()
         if (band == null) {
             // Nothing moved: the last reading stands, and is offered again so
             // that two frames agreeing still settles a line.
@@ -450,180 +417,25 @@ class GameTextSource @Inject constructor(
                 // changed; only the periodic one, which ignores it, renews it.
                 if (wholeDue) {
                     lastWholeAt = nowMs
-                    artUntil.fill(0L)
+                    scene.clearArtMask()
                 }
                 frontLayer(pixels, recognise(frame, 0, frame.height))
             } else {
                 how = "band ${bottom - top}px"
                 frontLayer(pixels, ChangedBand.merge(lastLines, recognise(frame, top, bottom), top, bottom))
             }
-            read = keepUnchanged(frame, fresh)
+            read = scene.keepUnchanged(pixels, lastLines, fresh)
             lastGrid = grid
             lastLines = read
         }
         val readMs = System.currentTimeMillis() - started
 
-        // Speaker labels kept with their dialogue, wrapped lines joined into
-        // one utterance (`GameLayout`).
-        // Which script the game is written in, remembered for the frames that
-        // show too little text to tell (`GameLayout.controls`).
-        // Which script the game is written in, voted over recent frames so one
-        // frame of a shout in Latin letters does not change it.
-        val (latin, other) = GameLayout.scriptLetters(read)
-        kanaVotes = kanaVotes * SCRIPT_VOTE_DECAY + read.sumOf { line -> line.text.count { JapaneseScript.isPresentIn(it.toString()) } }
-        latinVotes = latinVotes * SCRIPT_VOTE_DECAY + latin
-        otherVotes = otherVotes * SCRIPT_VOTE_DECAY + other
-        if (latinVotes + otherVotes >= GameLayout.MIN_SCRIPT_LETTERS) otherScript = latinVotes * 2 < latinVotes + otherVotes
-        val selected = GameLayout.select(
-            read, frame.height, frame.width, otherScript, before = lastSelected, speakerSpots = speakerSpots,
-            columns = chatColumns.map { it.first },
+        val selected = scene.updateScriptAndSelect(read, frame.height, frame.width)
+        scene.updateArtMask(read, linesBefore, lastGridBefore, grid, readParts, how, frame.width, frame.height, nowMs, wholeEvery)
+        val (kept, dialogue, speakers) = scene.resolveDialogue(
+            pixels, read, selected, sceneChanged, now = System.currentTimeMillis(), inspect = inspect,
         )
-        lastSelected = selected
-        // Art is what changed and said nothing new: every line read there now
-        // was read there before. A line still typing, a scrolled bubble, a
-        // new choice — new words — keeps its part read. A whole reading is
-        // how anything new over art is found.
-        val cw = frame.width.toFloat() / GRID_COLUMNS
-        val ch = frame.height.toFloat() / GRID_ROWS
-        val parts = readParts.ifEmpty {
-            if (how != "whole") emptyList() else ChangedBand.regions(lastGridBefore, grid, GRID_COLUMNS, gap = REGION_GAP_CELLS).map { region ->
-                intArrayOf((region.columns.first * cw).toInt(), (region.rows.first * ch).toInt(), ((region.columns.last + 1) * cw).toInt(), ((region.rows.last + 1) * ch).toInt())
-            }
-        }
-        for (part in parts) {
-            val inPart = read.filter { it.bounds.right > part[0] && it.bounds.left < part[2] && it.bounds.bottom > part[1] && it.bounds.top < part[3] }
-            // The same words in the same place: scrolled, a chat's bubbles say
-            // what they said, somewhere else, and are not art. Nor are words
-            // read off the art itself, or a label over it read a little
-            // differently: a student's waterfall and the translucent panel
-            // over it were never left alone, and were read whole 20 times a
-            // minute on a screen nobody touched.
-            val minSide = minOf(frame.height, frame.width)
-            if (inPart.any { line ->
-                    GameTextFilter.judge(line, minSide) != GameTextFilter.Verdict.ON_ARTWORK &&
-                        linesBefore.none { !otherWords(it.text, line.text) && abs(it.bounds.top - line.bounds.top) <= line.bounds.height / 2 && abs(it.bounds.left - line.bounds.left) <= line.bounds.height }
-                }
-            ) continue
-            for (r in (part[1] / ch).toInt() until ((part[3] / ch).toInt() + 1).coerceAtMost(GRID_ROWS))
-                for (c in (part[0] / cw).toInt() until ((part[2] / cw).toInt() + 1).coerceAtMost(GRID_COLUMNS))
-                    artUntil[r * GRID_COLUMNS + c] = nowMs + wholeEvery
-        }
-        readParts = emptyList()
-
-        for (spot in GameLayout.speakerSpots(selected, minOf(frame.height, frame.width))) {
-            val others = speakerSpots.filter { abs(it.left - spot.left) > spot.height / 2 || abs(it.top - spot.top) > spot.height / 2 }
-            speakerSpots = (listOf(spot) + others).take(MAX_SPEAKER_SPOTS)
-        }
-        val now = System.currentTimeMillis()
-        // Everything remembered of where dialogue stood goes with the scene:
-        // a skill's pop-up — its name over its description, a speaker over a
-        // line — left its place remembered after it closed, and for a minute
-        // the status screen's labels under it were translated as dialogue,
-        // then vanished.
-        if (sceneChanged) {
-            chatColumns.clear()
-            conversation.clear()
-            senders.clear()
-        }
-        for (place in GameLayout.conversationPlaces(selected)) {
-            conversation.removeAll { (old, _) -> covers(old, place) }
-            conversation += place to now
-        }
-        // A speaker the story keeps hidden — 「？？？」 — is a name too, though
-        // it has no letters and is left out as a figure: the line under it
-        // is said. 「……待て。」 under it was too short to be a sentence, and
-        // with the scene cut every few lines the box was never remembered.
-        for (name in read.filter { r -> r.text.trim().length in 2..4 && r.text.trim().all { it in "?？" } }) {
-            for (said in selected.filter { GameLayout.speaksAbove(name.bounds, it.bounds) && it.text.any(Char::isLetter) }) {
-                conversation.removeAll { (old, _) -> covers(old, said.bounds) }
-                conversation += said.bounds to now
-            }
-        }
-        conversation.removeAll { (_, at) -> now - at > CONVERSATION_KEPT_MS }
-        while (conversation.size > MAX_CONVERSATION_PLACES) conversation.removeAt(0)
-        val places = conversation.map { it.first }
-        // A chat's columns: gone with the scene — closed, the chat's place
-        // is the home screen's buttons — and otherwise kept a while, so a
-        // screen of short replies scrolled into view is still the chat.
-        chatColumns.removeAll { (_, at) -> now - at > CONVERSATION_KEPT_MS }
-        val columns = chatColumns.map { it.first }
-        senders += GameLayout.repeatedNames(selected)
-        while (senders.size > MAX_SENDERS) senders.remove(senders.first())
-        val panels = panelsOf(pixels)
-        val kept = GameLayout.joinWrapped(
-            GameLayout.joinRows(selected, GameLayout.dialogue(selected, places, columns, senders, panels)),
-            panels,
-        )
-
-        val dialogue = GameLayout.dialogue(kept, places, columns, senders, panels)
-        val speakers = GameLayout.speakers(kept, places, columns, senders, panels)
-        inspect?.let { look ->
-            val reasons = HashMap<GameLine, String>()
-            GameLayout.dialogue(kept, places, columns, senders, panels, reasons)
-            look(read, kept, dialogue, speakers, reasons)
-        }
-        for (column in GameLayout.chatColumns(dialogue - speakers, GameLayout.underRepeatedNames(kept))) {
-            val i = chatColumns.indexOfFirst { it.first.sameAs(column) }
-            if (i < 0) chatColumns += column to now else chatColumns[i] = chatColumns[i].first.merged(column) to now
-        }
-        // Only what reads as dialogue: a line someone speaks, a narration, a
-        // choice, an instruction or a pop-up's sentence — and the speaker's
-        // name over it. A game's interface is left as it is. Measured on Blue
-        // Archive's mission menu and Fate/Grand Order's battles: its labels
-        // are short words, most of them kanji a Chinese reader reads anyway,
-        // drawn on art the patch cannot paint back cleanly; translated, they
-        // came out half-covered (「合同火力演習」 as 「大决战」 and 「演习」 over
-        // what was left of it), came and went as the art moved, and stood
-        // between the player and the buttons — for words learnt in an hour.
-        // And the interface words the reader cannot read, where they can be
-        // painted out cleanly and are not behind something: on a plain panel,
-        // in full contrast — a pop-up dims what is behind it, and the labels
-        // there are not what the player is looking at
-        // (`docs/systems/game-text.md`).
-        val minSide = minOf(frame.height, frame.width)
-        // Labels of one row of one size: a skill card's four labels. A row of
-        // three translated beside one over the selected card's glow (backdrop
-        // 16–17) left 「EXスキル」 alone in Japanese now and then.
-        fun rowMates(line: GameLine) = read.filter { o ->
-            o !== line && sameRow(o.bounds, line.bounds) && GameLayout.unreadableLabel(o) &&
-                min(o.typeHeight, line.typeHeight).toDouble() / max(o.typeHeight, line.typeHeight) >= SAME_TYPE_RATIO
-        }
-        // A button of two stacked words, one of them kanji: 「スキル」 over 「成長」.
-        // Only the kana half was a label to translate, and 「技能」 stood alone
-        // in the corner of a slanted button over the untranslated 「成長」. Such
-        // a button is the game's, like 「固有武器」 beside it: left whole.
-        fun halfOfButton(line: GameLine) = read.any { o ->
-            val stacked = (o.bounds.top - line.bounds.bottom) in -line.typeHeight / 4..line.typeHeight * 2 / 3 ||
-                (line.bounds.top - o.bounds.bottom) in -line.typeHeight / 4..line.typeHeight * 2 / 3
-            val centred = abs((o.bounds.left + o.bounds.right) / 2 - (line.bounds.left + line.bounds.right) / 2) <= line.typeHeight
-            o !== line && stacked && centred && o.text.none(Char::isDigit) &&
-                o.text.filter(Char::isLetter).let { l -> l.length >= 2 && l.all { it in '一'..'鿿' } } &&
-                min(o.typeHeight, line.typeHeight).toDouble() / max(o.typeHeight, line.typeHeight) >= SAME_TYPE_RATIO
-        }
-        val labels = read.filter { line ->
-            kept.none { it.bounds == line.bounds && it in dialogue } && GameLayout.unreadableLabel(line) && !halfOfButton(line) &&
-                GameTextFilter.judge(line, minOf(frame.height, frame.width)).let {
-                    it == GameTextFilter.Verdict.TRANSLATE || it == GameTextFilter.Verdict.TOO_SMALL ||
-                        // A label already translated on a plain panel is
-                        // translated on a translucent one too: 「レベルアップ」 on
-                        // one student's page and not on the next, its tab over
-                        // her blurred art (backdrop 17–24), read as two kinds of
-                        // screen. How busy a backdrop is still a panel (28)
-                        // is a first guess from these tabs, not a measurement.
-                        (
-                            it == GameTextFilter.Verdict.ON_ARTWORK && line.backdropError <= KNOWN_LABEL_MAX_BACKDROP &&
-                                (lines.knows(line.text) || rowMates(line).count { m -> GameTextFilter.judge(m, minSide) == GameTextFilter.Verdict.TRANSLATE } >= 2)
-                            )
-                } &&
-                contrastOf(pixels, line.bounds) >= ACTIVE_CONTRAST
-        }.toSet()
-        // Nothing behind a dimmer, dialogue or label: a pop-up darkens the
-        // screen under it, and the student's name and role there were read
-        // as a sentence and a reply and drawn over the dark — at the pop-up's
-        // side, the player not looking at them. Dimmed, nothing in the line
-        // is bright: neither its ink nor its panel.
-        val shown = (kept.filter { it in dialogue } + labels.filter { l -> kept.none { it.bounds == l.bounds && it in dialogue } })
-            .filter { unchangedSince(it.bounds) && !dimmed(pixels, it.bounds) }
+        val (labels, shown) = scene.selectShown(pixels, read, kept, dialogue, lines::knows, unchangedSince)
         // Why each kept line is not offered, as numbers: not said, moved
         // since, or behind a dimmer.
         val withheld = kept.filter { k -> shown.none { it === k } }
@@ -741,15 +553,7 @@ class GameTextSource @Inject constructor(
                 if (mates.size >= 3) rowOf[line.text + "@" + line.bounds.left] = mates.minOf { it.bounds.top } to mates.maxOf { it.bounds.bottom }
             }
             fun elementOf(key: String, read0: GameLine, conversational: Boolean, speaker: Boolean): TextElement {
-                // A message in a chat's column starts at the column, not where
-                // the recogniser's box did: 「んー」's box began on its bubble's
-                // tail, and its translation was set out past the bubble.
-                val column = if (speaker) null else chatColumns.firstOrNull { (c, _) -> !c.rightAligned && c.holds(read0) }?.first
-                val line = if (column != null && read0.bounds.left < column.edge - read0.typeHeight / 4) {
-                    read0.copy(bounds = TextBounds(column.edge - COLUMN_START_SLACK_PX, read0.bounds.top, read0.bounds.right, read0.bounds.bottom, read0.bounds.space))
-                } else {
-                    read0
-                }
+                val line = scene.alignToChatColumn(read0, speaker)
                 // Every line read, not only those kept: a name left untranslated
                 // still has ink an affiliation's patch must not grow into.
                 // Remembered per row, so a label settling later on the row, or
@@ -762,7 +566,7 @@ class GameTextSource @Inject constructor(
                 val siblings = if (conversational || speaker) emptyList() else shown.filter { o ->
                     o !== read0 && o !in dialogue && GameLayout.isLabel(o.text) && sameRow(o.bounds, read0.bounds)
                 }.sortedBy { it.bounds.left }.map { it.text }
-                val element = GameElements.toElement(key, inked, look, conversational, windowBounds, packageName, session, kanaVotes, speaker = speaker, row = siblings)
+                val element = GameElements.toElement(key, inked, look, conversational, windowBounds, packageName, session, scene.kanaVotes, speaker = speaker, row = siblings)
                 roles[element.id] = speaker
                 GameFrameLook.lookOf(pixels, line.bounds)?.let { publishedLooks[key] = line.bounds to it }
                 if (element.style.backdrop != null) {
@@ -849,44 +653,6 @@ class GameTextSource @Inject constructor(
     }
 
     /**
-     * A line whose pixels have not changed keeps its last reading. Over
-     * moving art the recogniser reads the same still line differently from
-     * frame to frame, and behind a translucent history screen it took in the
-     * dimmed dialogue box or did not — six readings of one entry, each
-     * withdrawing the last. Where the line's own pixels are the same as they
-     * were, so is its text; only a line whose pixels changed — typed, scrolled,
-     * replaced — is read again.
-     */
-    private fun keepUnchanged(frame: Bitmap, fresh: List<GameLine>): List<GameLine> {
-        val pixels = BitmapFramePixels(frame)
-        val looks = HashMap<GameLine, IntArray>()
-        val still = lastLines.filter { old ->
-            val before = lastLooks[old] ?: return@filter false
-            val now = GameFrameLook.lookOf(pixels, old.bounds) ?: return@filter false
-            looks[old] = now
-            largestDifference(before, now) <= STILL_LOOK_LUMA
-        }
-        // A fresh reading that reaches past the still line — a typewriter's
-        // next characters, outside the box the line had — is a changed line.
-        fun within(inner: TextBounds, outer: TextBounds): Boolean {
-            val slack = outer.height / 2
-            return inner.left >= outer.left - slack && inner.right <= outer.right + slack &&
-                inner.top >= outer.top - slack && inner.bottom <= outer.bottom + slack
-        }
-        val grown = still.filter { old -> fresh.any { covers(old.bounds, it.bounds) && !within(it.bounds, old.bounds) } }.toSet()
-        // Or read now as pieces where it was one line: a speaker's row read
-        // before its dialogue had typed was not split into name and
-        // affiliation, and, its pixels unchanged, stayed one label —
-        // 「阿子风纪委员会」 — for the whole line.
-        val split = still.filter { old -> fresh.count { within(it.bounds, old.bounds) && it.text != old.text } >= 2 }.toSet()
-        val stillKept = still - grown - split
-        val kept = fresh.filter { line -> stillKept.none { covers(it.bounds, line.bounds) } } + stillKept
-        for (line in kept) if (line !in looks) GameFrameLook.lookOf(pixels, line.bounds)?.let { looks[line] = it }
-        lastLooks = looks
-        return kept
-    }
-
-    /**
      * Withdraws, before reading the frame, every published line whose place
      * now shows something else. Read first, a scrolled chat's translations
      * stood over the bubbles that had moved in for as long as the recogniser
@@ -951,12 +717,6 @@ class GameTextSource @Inject constructor(
 
     private var movedOut: List<TextElement> = emptyList()
 
-    /** Mostly different characters: another line, not the same one read a little differently. */
-    private fun otherWords(a: String, b: String): Boolean {
-        val shared = a.toSet().intersect(b.toSet()).size
-        return shared * 2 < minOf(a.toSet().size, b.toSet().size)
-    }
-
     /** Mean brightness of a [GRID_COLUMNS] x [GRID_ROWS] grid, for [ChangedBand]. */
     private fun gridOf(frame: Bitmap): IntArray {
         val small = Bitmap.createScaledBitmap(frame, GRID_COLUMNS, GRID_ROWS, true)
@@ -976,22 +736,12 @@ class GameTextSource @Inject constructor(
             lines = StableLines()
             lastGrid = null
             lastLines = emptyList()
-            lastLooks = emptyMap()
-            artUntil.fill(0L)
+            scene.clear()
             lastWholeAt = 0L
             typedLately = false
             typingSince = 0L
             offered.clear()
             styleMemory.clear()
-            otherScript = null
-            latinVotes = 0.0
-            kanaVotes = 0.0
-            otherVotes = 0.0
-            lastSelected = emptyList()
-            conversation.clear()
-            chatColumns.clear()
-            senders.clear()
-            speakerSpots = emptyList()
             session += 1
         }
         events.emit(TextSourceEvent.Cleared(TextSourceType.GAME))
@@ -1118,30 +868,16 @@ class GameTextSource @Inject constructor(
     private companion object {
         const val TAG = "GameText"
 
+        /**
+         * ML Kit refuses anything under 32 px a side, and the refusal used to
+         * throw out of the whole frame's reading — measured, 43 frames of a
+         * story scene read as nothing. A margin of the frame around the piece
+         * clears that and keeps the glyphs' edges.
+         */
         const val MIN_RECOGNISABLE_PX = 32
 
         /** Two pictures this close in time can say a line stood still; the platform takes one every ~350 ms. */
         const val STILL_PAIR_MS = 800L
-
-        /** Places remembered where a speaker's name has stood. */
-        const val MAX_SPEAKER_SPOTS = 4
-
-        /** The most backdrop error a label translated before may have and still be translated; see [readOne]. */
-        const val KNOWN_LABEL_MAX_BACKDROP = 28.0
-
-        /**
-         * How long a place a conversation was in stays a place for dialogue:
-         * long enough for a story's silences, short enough that a menu shown
-         * after the story is not read as one.
-         */
-        const val CONVERSATION_KEPT_MS = 60_000L
-        const val MAX_CONVERSATION_PLACES = 12
-
-        /** How much of the script vote each frame keeps from the last: about the last 50 frames count. */
-        const val SCRIPT_VOTE_DECAY = 0.98
-
-
-        const val MAX_SENDERS = 32
 
         /** How often a picture is taken to watch for translations to withdraw, at most. */
         const val WATCH_INTERVAL_MS = 1000L
@@ -1175,10 +911,6 @@ class GameTextSource @Inject constructor(
 
         /** How long readings stay whole while dialogue types out: as long as `StableLines` holds a typing line back. */
         const val TYPING_WHOLE_MS = 4000L
-
-        /** How far before a chat column's edge a message's patch starts. */
-        const val COLUMN_START_SLACK_PX = 2
-
 
         /** A band this tall is a new screen, not a new line: read it whole. */
         const val WHOLE_FRAME_FRACTION = 0.5f

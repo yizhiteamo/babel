@@ -49,8 +49,10 @@ data class RawRecognisedLine(
  * conditional re-reading rules for recognised game lines.
  *
  * Stateful caches ([splits], [rereads]) and [iconBoxes] belong to the fixed
- * [GameLineRefiner] instance created by `GameTextSource` (none of the three is
- * cleared by `GameTextSource.clear()`, preserving the #39 status quo).
+ * [GameLineRefiner] instance created by `GameTextSource`: [iconBoxes] is
+ * cleared per recognised rectangle in [clearIconsIn] at the start of
+ * `recognise`, and none of the three is cleared by `GameTextSource.clear()`
+ * (preserving the #39 status quo).
  *
  * **Not thread-safe.** All three collections are read and written outside
  * `GameTextSource.lock` by the single recognition flow (`recognise`), while
