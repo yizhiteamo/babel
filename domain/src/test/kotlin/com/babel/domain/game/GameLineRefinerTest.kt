@@ -7,8 +7,29 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.test.runTest
 
 class GameLineRefinerTest {
+
+    private data class RereadCall(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val scale: Int,
+    )
+
+    private class FakeRereader(
+        private val replies: (RereadCall) -> String?,
+    ) {
+        val calls = mutableListOf<RereadCall>()
+
+        val callback: suspend (Int, Int, Int, Int, Int) -> String? = { l, t, r, b, scale ->
+            val call = RereadCall(l, t, r, b, scale)
+            calls += call
+            replies(call)
+        }
+    }
 
     private fun box(left: Int, top: Int, right: Int, bottom: Int) =
         TextBounds(left, top, right, bottom, CoordinateSpace.SCREEN)
@@ -241,5 +262,233 @@ class GameLineRefinerTest {
         assertEquals("エピソード情報", joinedWords[0].text)
         assertEquals(box(40, 20, 380, 81), joinedWords[0].bounds)
         assertEquals("ストーリー", joinedWords[1].text)
+    }
+
+    @Test
+    fun `atTypeChange splits simultaneous size and colour change caches by coordinates and preserves issue 39 status quo`() = runTest {
+        val refiner = GameLineRefiner()
+        val target = box(20, 20, 220, 50) // w = 200, h = 30 (>= 4 * h)
+        // Left: 8-px tall blue-grey ink at x in 30 until 100; gap at 100 until 116; right: 14-px tall dark ink at 116 until 200.
+        val splitFrame = frameOf(260, 80) { x, y ->
+            when {
+                x in 30 until 100 && y in 32..39 -> GamePixels.rgb(60, 100, 170)
+                x in 116 until 200 && y in 26..39 -> GamePixels.rgb(30, 30, 30)
+                else -> grey(240)
+            }
+        }
+        val fake = FakeRereader { call ->
+            when (call) {
+                RereadCall(20, 20, 100, 50, 1) -> "ノーマルスキル"
+                RereadCall(116, 20, 220, 50, 1) -> "決定的な手がかり"
+                else -> error("unexpected reread call: $call")
+            }
+        }
+
+        val expected = listOf(
+            "ノーマルスキル" to box(20, 20, 100, 50),
+            "決定的な手がかり" to box(116, 20, 220, 50),
+        )
+        assertEquals(expected, refiner.atTypeChange(splitFrame, target, fake.callback))
+        assertEquals(
+            listOf(RereadCall(20, 20, 100, 50, 1), RereadCall(116, 20, 220, 50, 1)),
+            fake.calls,
+        )
+
+        // Cache hit on repeated lookup skips invoking reread.
+        assertEquals(expected, refiner.atTypeChange(splitFrame, target, fake.callback))
+        assertEquals(2, fake.calls.size)
+
+        // Existing #39 behavior: rereads keys only by quantized coordinates ("size@2,2,27,6") and is not invalidated
+        // when the frame's pixels at those coordinates change to a uniform unsplit panel.
+        val blankFrame = frameOf(260, 80) { _, _ -> grey(240) }
+        assertNull(GameLineRefiner().atTypeChange(blankFrame, target, fake.callback))
+        assertEquals(expected, refiner.atTypeChange(blankFrame, target, fake.callback))
+        assertEquals(2, fake.calls.size)
+    }
+
+    @Test
+    fun `splitByColour splits speaker and affiliation caches in splits and falls back when a piece reads blank`() = runTest {
+        val refiner = GameLineRefiner()
+        val lineBox = box(20, 20, 220, 50)
+        val speakerLine = GameLine("ツムギワイルドハント芸術学院", lineBox, backdropError = 3.0, typeHeight = 28)
+        val twoColourFrame = frameOf(260, 80) { x, y ->
+            when {
+                x in 30 until 90 && y in 26..39 -> GamePixels.rgb(245, 245, 245) // white speaker name
+                x in 110 until 200 && y in 30..39 -> GamePixels.rgb(60, 210, 245) // cyan affiliation (cut at x = 99)
+                else -> grey(30)
+            }
+        }
+        val fake = FakeRereader { call ->
+            when (call) {
+                RereadCall(20, 20, 99, 50, 1) -> "ツムギ"
+                RereadCall(99, 20, 220, 50, 1) -> "ワイルドハント芸術学院"
+                else -> error("unexpected reread call: $call")
+            }
+        }
+
+        val pieces = refiner.splitByColour(twoColourFrame, speakerLine, fake.callback)
+        assertEquals(listOf("ツムギ", "ワイルドハント芸術学院"), pieces.map { it.text })
+        assertEquals(listOf(box(20, 20, 99, 50), box(99, 20, 220, 50)), pieces.map { it.bounds })
+        assertEquals(
+            listOf(RereadCall(20, 20, 99, 50, 1), RereadCall(99, 20, 220, 50, 1)),
+            fake.calls,
+        )
+
+        // Cache hit on splits skips invoking reread, even if pixel content changes (#39 status quo).
+        val unsplitFrame = frameOf(260, 80) { _, _ -> grey(30) }
+        assertEquals(pieces, refiner.splitByColour(unsplitFrame, speakerLine, fake.callback))
+        assertEquals(2, fake.calls.size)
+
+        // When any cut piece rereads as blank/null, splitByColour keeps the original whole line.
+        val failedReread = FakeRereader { call ->
+            if (call.left == 20) "ツムギ" else null
+        }
+        assertEquals(
+            listOf(speakerLine),
+            GameLineRefiner().splitByColour(twoColourFrame, speakerLine, failedReread.callback),
+        )
+        assertEquals(2, failedReread.calls.size)
+    }
+
+    @Test
+    fun `withoutLeadingIcon and badgeWidth strip coloured badges record iconBoxes and evict per region`() = runTest {
+        val refiner = GameLineRefiner()
+        val nameBox = box(16, 16, 136, 46) // w = 120, h = 30 -> glyph = 30 (x in 16 until 46)
+        val badgeFrame = frameOf(180, 70) { x, y ->
+            when {
+                x in 16 until 46 && y in 24..35 -> GamePixels.rgb(220, 60, 130) // pink heart badge (< h/2 rows so not a bar)
+                x in 46 until 106 && y in 24..35 && (x % 4) < 2 -> GamePixels.rgb(35, 35, 35) // dark name ink
+                else -> grey(240)
+            }
+        }
+        val fake = FakeRereader { call ->
+            when (call) {
+                RereadCall(16, 16, 46, 46, 2) -> "44" // badge number reread at 2x
+                RereadCall(46, 16, 136, 46, 1) -> "ハナコ" // rest-of-box reread recovers lost 'ハ'
+                else -> error("unexpected reread call: $call")
+            }
+        }
+
+        val (cleaned, restBox) = refiner.withoutLeadingIcon(badgeFrame, "ワナコ", nameBox, kana = true, reread = fake.callback)
+        assertEquals("ハナコ", cleaned)
+        assertEquals(box(46, 16, 136, 46), restBox)
+        assertEquals(
+            listOf(RereadCall(16, 16, 46, 46, 2), RereadCall(46, 16, 136, 46, 1)),
+            fake.calls,
+        )
+        assertEquals(listOf(box(16, 16, 46, 46)), refiner.iconBoxes)
+
+        // Second pass hits both "badge:ワ@2,2" and "beside@5,2,17" caches without calling reread.
+        assertEquals(
+            "ハナコ" to box(46, 16, 136, 46),
+            refiner.withoutLeadingIcon(badgeFrame, "ワナコ", nameBox, kana = true, reread = fake.callback),
+        )
+        assertEquals(2, fake.calls.size)
+        assertEquals(2, refiner.iconBoxes.size)
+
+        // Regional icon eviction clears only overlapping boxes.
+        refiner.clearIconsIn(0, 0, 12, 12)
+        assertEquals(2, refiner.iconBoxes.size)
+        refiner.clearIconsIn(0, 0, 80, 80)
+        assertTrue(refiner.iconBoxes.isEmpty())
+    }
+
+    @Test
+    fun `withLostStart withSentencePiecesJoined and withFiguresReadAgain invoke reread in exact order and cache`() = runTest {
+        val refiner = GameLineRefiner()
+
+        // 1. withLostStart expands left by box.height at scale = 2 and drops readings that still start with a mark.
+        val lostBox = box(80, 40, 200, 64) // height = 24 -> left - height = 56
+        val lostFake = FakeRereader { call ->
+            assertEquals(RereadCall(56, 40, 200, 64, 2), call)
+            "ノーマルスキル"
+        }
+        assertEquals("ノーマルスキル", refiner.withLostStart("-マルスキル", lostBox, lostFake.callback))
+        assertEquals("ノーマルスキル", refiner.withLostStart("-マルスキル", lostBox, lostFake.callback))
+        assertEquals(1, lostFake.calls.size)
+
+        val unrecoverableFake = FakeRereader { "-マルスキル" }
+        assertNull(GameLineRefiner().withLostStart("-マルスキル", lostBox, unrecoverableFake.callback))
+        assertEquals(1, unrecoverableFake.calls.size)
+
+        // 2. withSentencePiecesJoined strips split '?' before a particle, rereads union box at scale = 2, and caches by coordinates (#39).
+        val pieceA = GameLine("攻撃速度?", box(40, 100, 160, 132), backdropError = 2.0, typeHeight = 28)
+        val pieceB = GameLine("を30.6%増加。", box(164, 100, 320, 132), backdropError = 4.0, typeHeight = 30)
+        val joinFake = FakeRereader { call ->
+            assertEquals(RereadCall(40, 100, 320, 132, 2), call)
+            "攻撃速度を30.6%増加。"
+        }
+        val joined = refiner.withSentencePiecesJoined(listOf(pieceA, pieceB), joinFake.callback)
+        assertEquals(1, joined.size)
+        assertEquals("攻撃速度を30.6%増加。", joined[0].text)
+        assertEquals(box(40, 100, 320, 132), joined[0].bounds)
+        assertEquals(28, joined[0].typeHeight)
+        assertEquals(1, joinFake.calls.size)
+
+        // Existing #39 behavior: "joined@5,12,40" keys only by coordinates, so different text at the same union box hits cache.
+        val otherA = pieceA.copy(text = "回避値?")
+        val otherB = pieceB.copy(text = "を15.0%増加。")
+        assertEquals("攻撃速度を30.6%増加。", refiner.withSentencePiecesJoined(listOf(otherA, otherB), joinFake.callback)[0].text)
+        assertEquals(1, joinFake.calls.size)
+
+        // 3. withFiguresReadAgain tries scale = 1 first and stops if improved; otherwise falls back to scale = 2.
+        val figBox = box(40, 200, 340, 236)
+        val figLine = GameLine("治癒力を955増加。", figBox, backdropError = 2.0, typeHeight = 30)
+        val scale1Wins = FakeRereader { call ->
+            assertEquals(RereadCall(40, 200, 340, 236, 1), call)
+            "治癒力を1955増加。"
+        }
+        assertEquals("治癒力を1955増加。", refiner.withFiguresReadAgain(figLine, scale1Wins.callback).text)
+        assertEquals(listOf(RereadCall(40, 200, 340, 236, 1)), scale1Wins.calls)
+
+        val scale2Fallback = FakeRereader { call ->
+            when (call.scale) {
+                1 -> "治癒力を955増加。" // no improvement -> triggers scale = 2
+                2 -> "治癒力を1955増加。"
+                else -> error("unexpected scale: $call")
+            }
+        }
+        val freshRefiner = GameLineRefiner()
+        assertEquals("治癒力を1955増加。", freshRefiner.withFiguresReadAgain(figLine, scale2Fallback.callback).text)
+        assertEquals(
+            listOf(RereadCall(40, 200, 340, 236, 1), RereadCall(40, 200, 340, 236, 2)),
+            scale2Fallback.calls,
+        )
+        // Repeat call hits "figures@5,25,42:治癒力を955増加。" cache.
+        assertEquals("治癒力を1955増加。", freshRefiner.withFiguresReadAgain(figLine, scale2Fallback.callback).text)
+        assertEquals(2, scale2Fallback.calls.size)
+    }
+
+    @Test
+    fun `withRowGapsRead rereads missing small label in wide row gap at 2x and caches by coordinates`() = runTest {
+        val refiner = GameLineRefiner()
+        // Frame height 1000 -> SMALL_LABEL_OF_HEIGHT * 1000 = 24; typeHeight = 20 qualifies as small.
+        val label0 = GameLine("ノーマル", box(20, 40, 80, 60), backdropError = 2.0, typeHeight = 20)
+        // Gap 0 is 170 px (80..250); gap 1 is usual = 20 px (310..330); 170 >= 20 * 2 + 20 * 2 = 80.
+        val label1 = GameLine("パッシブ", box(250, 40, 310, 60), backdropError = 2.0, typeHeight = 20)
+        val label2 = GameLine("サブスキル", box(330, 40, 390, 60), backdropError = 2.0, typeHeight = 20)
+        val rowFrame = frameOf(440, 1000) { x, y ->
+            when {
+                y in 44..51 && x in 24..75 -> grey(40) // reference ink colour in label0
+                y in 44..51 && x in 116..172 -> grey(40) // missing label ink cluster -> extent [114, 40, 175, 60)
+                else -> grey(240)
+            }
+        }
+        val fake = FakeRereader { call ->
+            assertEquals(RereadCall(114, 40, 175, 60, 2), call)
+            "|EXスキル "
+        }
+
+        val completed = refiner.withRowGapsRead(rowFrame, listOf(label0, label1, label2), fake.callback)
+        assertEquals(4, completed.size)
+        assertEquals("EXスキル", completed.last().text)
+        assertEquals(box(114, 40, 175, 60), completed.last().bounds)
+        assertEquals(1, fake.calls.size)
+
+        // Cached under "gap@14,5,21" so a second pass does not invoke reread (#39 coordinate-only cache key).
+        val second = refiner.withRowGapsRead(rowFrame, listOf(label0, label1, label2), fake.callback)
+        assertEquals(4, second.size)
+        assertEquals("EXスキル", second.last().text)
+        assertEquals(1, fake.calls.size)
     }
 }
