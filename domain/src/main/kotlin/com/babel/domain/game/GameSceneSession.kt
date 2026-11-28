@@ -1,6 +1,8 @@
 package com.babel.domain.game
 
 import com.babel.core.model.TextBounds
+import com.babel.core.model.TextElement
+import com.babel.core.model.TextElementId
 import com.babel.domain.game.GameFrameLook.ACTIVE_CONTRAST
 import com.babel.domain.game.GameFrameLook.GRID_COLUMNS
 import com.babel.domain.game.GameFrameLook.GRID_ROWS
@@ -8,10 +10,19 @@ import com.babel.domain.game.GameFrameLook.STILL_LOOK_LUMA
 import com.babel.domain.game.GameFrameLook.contrastOf
 import com.babel.domain.game.GameFrameLook.covers
 import com.babel.domain.game.GameFrameLook.dimmed
+import com.babel.domain.game.GameFrameLook.foundAt
+import com.babel.domain.game.GameFrameLook.inked
 import com.babel.domain.game.GameFrameLook.largestDifference
+import com.babel.domain.game.GameFrameLook.lookDifference
+import com.babel.domain.game.GameFrameLook.replaced
+import com.babel.domain.game.GameFrameLook.replacedSince
+import com.babel.domain.game.GameFrameLook.sharedShift
+import com.babel.domain.game.GameLineRefiner.Companion.overlaps
 import com.babel.domain.game.GameLineStyle.sameRow
 import com.babel.domain.game.GamePanelSampler.REGION_GAP_CELLS
+import com.babel.domain.game.GamePanelSampler.panelAround
 import com.babel.domain.game.GamePanelSampler.panelsOf
+import com.babel.domain.game.GamePanelSampler.repainted
 import com.babel.domain.game.GameStyleMemory.Companion.SAME_TYPE_RATIO
 import com.babel.domain.vision.JapaneseScript
 import kotlin.math.abs
@@ -19,16 +30,28 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Per-game scene, script-vote, dynamic art-mask, and dialogue-memory session
- * state for `GameTextSource`.
+ * Per-game scene, script-vote, dynamic art-mask, dialogue-memory,
+ * typewriter-room, and overlay-withdrawal session state for `GameTextSource`.
  *
- * **Not thread-safe — shared/reset access must only be called inside
- * `GameTextSource.lock`:** [clear] and lock-held readers ([alignToChatColumn],
- * [kanaVotes]) are called inside `GameTextSource.lock`, while pre-lock frame
- * analysis methods ([seenGrid], [clearArtMask], [keepUnchanged],
- * [updateScriptAndSelect], [updateArtMask], [resolveDialogue], [selectShown])
- * run sequentially on the single `readOne` consumer coroutine before
- * `GameTextSource.lock` is acquired so OCR never blocks `withdrawReplaced`.
+ * **Not thread-safe.** Its state and methods fall into two groups with distinct
+ * calling contexts:
+ *
+ * 1. **Pre-lock analysis state** (`otherScript`, `latinVotes`, [kanaVotes],
+ *    `otherVotes`, `lastSelected`, `speakerSpots`, `conversation`,
+ *    `chatColumns`, `senders`, `lastLooks`, `artUntil`): mutated by
+ *    [seenGrid], [clearArtMask], [keepUnchanged], [updateScriptAndSelect],
+ *    [updateArtMask], [resolveDialogue], and [selectShown], which **must only
+ *    be called sequentially on the single `readOne` consumer coroutine** before
+ *    acquiring `GameTextSource.lock` (so ML Kit OCR never blocks
+ *    [withdrawReplaced]). [kanaVotes] and `chatColumns` ([alignToChatColumn])
+ *    are also read later in the same `readOne` turn inside `GameTextSource.lock`,
+ *    and [selectShown] reads `lines.knows`.
+ * 2. **Lock-protected settling, publication, and withdrawal state** (`lines`,
+ *    [session], `published`, `shownElements`, `erased`, `publishedLooks`,
+ *    `typingSince`, [typedLately]): mutated and read by [settle],
+ *    [buildElements], [withdrawReplaced], and [clear], which **must only be
+ *    called while holding `GameTextSource.lock`** ([typedLately] is also read
+ *    at the start of `readOne` on the single consumer coroutine).
  *
  * Leading-icon bounds (`iconBoxes`) are owned by `GameTextSource`'s fixed
  * [GameLineRefiner] instance and cleared per recognised region in
@@ -41,6 +64,24 @@ class GameSceneSession {
         val dialogue: Set<GameLine>,
         val speakers: Set<GameLine>,
     )
+
+    data class SettleBatch(
+        val update: StableLines.Update,
+        val removedIds: List<TextElementId>,
+    )
+
+    data class ElementBatch(
+        val repainted: List<TextElement>,
+        val settled: List<Pair<StableLines.Settled, TextElement>>,
+        val weighed: List<TextElement>,
+    )
+
+    data class Withdrawal(
+        val moved: List<TextElement>,
+        val removed: List<TextElementId>,
+    )
+
+    private var lines = StableLines()
 
     var otherScript: Boolean? = null
         private set
@@ -68,11 +109,38 @@ class GameSceneSession {
     private val conversation = mutableListOf<Pair<TextBounds, Long>>()
     private var speakerSpots: List<TextBounds> = emptyList()
 
+    /**
+     * Bumped when the screen is cleared. A conversation's lines share one, so
+     * the translator's dialogue context carries across them (`PageContext`
+     * pages by revision).
+     */
+    var session = 0L
+        private set
+    private val published = mutableMapOf<String, TextElementId>()
+
+    /** What each published key was last shown as, for moving it; see [withdrawReplaced]. */
+    private val shownElements = mutableMapOf<String, TextElement>()
+
+    /**
+     * A published line whose original was painted out, and the panel it was
+     * painted from, for [repainted].
+     */
+    private class Erased(val line: GameLine, val conversational: Boolean, val speaker: Boolean, val panel: Pair<Double, Double>)
+    private val erased = mutableMapOf<String, Erased>()
+
+    /** Where each published line was and what its place looked like then, for [replacedSince]. */
+    private val publishedLooks = mutableMapOf<String, Pair<TextBounds, IntArray>>()
+
     /** What each line of `lastLines` looked like, for [keepUnchanged]. */
     private var lastLooks: Map<GameLine, IntArray> = emptyMap()
 
     /** Grid cells of moving art, until when; see `readOne`. */
     private val artUntil = LongArray(GRID_COLUMNS * GRID_ROWS)
+
+    /** A line of dialogue was typing out on the last picture read; see `readOne`. */
+    var typedLately = false
+        private set
+    private var typingSince = 0L
 
     fun seenGrid(grid: IntArray, lastGrid: IntArray?, wholeDue: Boolean, nowMs: Long): IntArray =
         if (wholeDue) grid else lastGrid?.let { before -> IntArray(grid.size) { if (artUntil[it] > nowMs) before[it] else grid[it] } } ?: grid
@@ -252,7 +320,6 @@ class GameSceneSession {
         read: List<GameLine>,
         kept: List<GameLine>,
         dialogue: Set<GameLine>,
-        knowsLabel: (String) -> Boolean,
         unchangedSince: (TextBounds) -> Boolean = { true },
     ): Pair<Set<GameLine>, List<GameLine>> {
         // Only what reads as dialogue: a line someone speaks, a narration, a
@@ -301,7 +368,7 @@ class GameSceneSession {
                         // is a first guess from these tabs, not a measurement.
                         (
                             it == GameTextFilter.Verdict.ON_ARTWORK && line.backdropError <= KNOWN_LABEL_MAX_BACKDROP &&
-                                (knowsLabel(line.text) || rowMates(line).count { m -> GameTextFilter.judge(m, minSide) == GameTextFilter.Verdict.TRANSLATE } >= 2)
+                                (lines.knows(line.text) || rowMates(line).count { m -> GameTextFilter.judge(m, minSide) == GameTextFilter.Verdict.TRANSLATE } >= 2)
                             )
                 } &&
                 contrastOf(pixels, line.bounds) >= ACTIVE_CONTRAST
@@ -332,10 +399,246 @@ class GameSceneSession {
         }
     }
 
-    /** Resets all pre-lock session state. Must only be called inside `GameTextSource.lock`. */
+    /**
+     * Advances [StableLines] and typewriter-room tracking, removing gone lines
+     * from the published/erased maps. Must only be called inside `GameTextSource.lock`.
+     */
+    fun settle(
+        pixels: FramePixels,
+        read: List<GameLine>,
+        shown: List<GameLine>,
+        dialogue: Set<GameLine>,
+        speakers: Set<GameLine>,
+        sceneChanged: Boolean,
+        typingNowMs: Long,
+        settleNowMs: Long,
+        stillOnScreen: (GameLine) -> Boolean = { false },
+        stillInPieces: (TextBounds, Int) -> Boolean? = { _, _ -> null },
+    ): SettleBatch {
+        // A line of dialogue is still only if the rest of its box is: a
+        // typewriter line's typed part stands still while the letters
+        // after it, and the next row, are still appearing. Taken as still
+        // by its own box, 「連邦生徒会統括室の室長および、」 was published
+        // half typed, and its translation stood over the line as the rest
+        // typed out beside and under it.
+        // And piece by piece: the few letters typed between two pictures
+        // are too little of a box that wide to count. Read in bands while
+        // it typed, 「リン行政官……あなた、自分が連邦生徒会の顔だという」
+        // settled as three lines — each piece seen twice — and the later
+        // ones were read beside the patch of the first.
+        // The room is the box's, from where its lines begin: a piece read
+        // from the middle of a line has the rest of the line, and the
+        // next one, typing out to its left and under it.
+        val boxLeft = dialogue.filter { it !in speakers }.minOfOrNull { it.bounds.left }
+        fun typingRoom(line: GameLine): TextBounds =
+            typingRoomOf(line, boxLeft, pixels.width, pixels.height)
+        // And a piece of words with hiragana in it taken as a label: a
+        // narration's first line, no speaker over it and no dialogue on
+        // the screen before, typed out as 「活を送」 and 「いますが」, each
+        // a phrase a label may be, and each settled alone. Only letters
+        // appearing just after it on its row count, so a menu's label is
+        // not held for art moving beside it.
+        fun typingAfter(line: GameLine): TextBounds =
+            typingAfterOf(line, pixels.width)
+        val typing: (GameLine) -> Boolean = { line ->
+            if (line in dialogue) {
+                line !in speakers && stillInPieces(typingRoom(line), line.typeHeight * TYPING_PIECE_OF_HEIGHT) == false
+            } else {
+                line.text.any { it in 'ぁ'..'ゖ' } && line.bounds.right < pixels.width - line.typeHeight &&
+                    stillInPieces(typingAfter(line), line.typeHeight * TYPING_PIECE_OF_HEIGHT) == false
+            }
+        }
+        // For as long as typing is held back at most: art moving under
+        // a translucent box would otherwise keep every reading whole.
+        val typingNow = shown.any(typing)
+        if (!typingNow) typingSince = 0L else if (typingSince == 0L) typingSince = typingNowMs
+        typedLately = typingNow && typingNowMs - typingSince < TYPING_WHOLE_MS
+        val stillWhole: (GameLine) -> Boolean = { line ->
+            (if (line !in dialogue) stillOnScreen(line) else stillOnScreen(line.copy(bounds = typingRoom(line)))) && !typing(line)
+        }
+        val update = lines.next(shown, now = settleNowMs, sceneChanged = sceneChanged, stillOnScreen = stillWhole, typing = typing, stillInked = { gone ->
+            // Still there only if its place still holds ink, and not other
+            // words: a new speaker's name read in the tab before it is
+            // kept left the last speaker's translation over it for four
+            // frames (「雷夫」 over 「Dr.ロマン」).
+            inked(pixels, gone.bounds) && read.none { otherWords(it.text, gone.text) && overlaps(it.bounds, gone.bounds) } &&
+                // Nor where its pixels are no longer what they were when
+                // it was published: a chat scrolled, other bubbles moved
+                // into its place, nothing read there matched it, and its
+                // translation stood over them for four frames — 3 s.
+                !replacedSince(pixels, publishedLooks, gone.bounds)
+        }, heldStill = { key ->
+            publishedLooks[key]?.let { (box, then) -> GameFrameLook.lookOf(pixels, box)?.let { now -> lookDifference(then, now) <= STILL_LOOK_LUMA } } == true
+        })
+        update.gone.forEach { erased.remove(it) }
+        update.gone.forEach { publishedLooks.remove(it); shownElements.remove(it) }
+        val gone = update.gone.mapNotNull { published.remove(it) }
+        return SettleBatch(update, gone)
+    }
+
+    /**
+     * Builds repainted and newly settled [TextElement]s and updates published
+     * tracking maps. Must only be called inside `GameTextSource.lock`.
+     */
+    fun buildElements(
+        pixels: FramePixels,
+        read: List<GameLine>,
+        shown: List<GameLine>,
+        dialogue: Set<GameLine>,
+        speakers: Set<GameLine>,
+        update: StableLines.Update,
+        windowBounds: TextBounds,
+        packageName: String,
+        styleMemory: GameStyleMemory,
+        iconBoxes: List<TextBounds>,
+    ): ElementBatch {
+        val roles = HashMap<TextElementId, Boolean>()
+        // A row of labels of one size is set alike: one weight and one ink.
+        // Each measured alone, a skill card's 「普通技能」 came out bold
+        // beside three regular ones — strokes 0.18 against 0.15, either
+        // side of the renderer's step. Not one box: grown to the row's,
+        // a menu bar's label patch reached up over the icon above it.
+        val rowOf = HashMap<String, Pair<Int, Int>>()
+        for (line in shown) {
+            if (line in dialogue || !GameLayout.isLabel(line.text)) continue
+            val mates = shown.filter { o ->
+                o !in dialogue && GameLayout.isLabel(o.text) && sameRow(o.bounds, line.bounds) &&
+                    min(o.typeHeight, line.typeHeight).toDouble() / max(o.typeHeight, line.typeHeight) >= SAME_TYPE_RATIO
+            }
+            if (mates.size >= 3) rowOf[line.text + "@" + line.bounds.left] = mates.minOf { it.bounds.top } to mates.maxOf { it.bounds.bottom }
+        }
+        fun elementOf(key: String, read0: GameLine, conversational: Boolean, speaker: Boolean): TextElement {
+            val line = alignToChatColumn(read0, speaker)
+            // Every line read, not only those kept: a name left untranslated
+            // still has ink an affiliation's patch must not grow into.
+            // Remembered per row, so a label settling later on the row, or
+            // on the next student's page, is set as the first ones were:
+            // measured each time, strokes of one font came out 0.15–0.20,
+            // either side of the renderer's step between weights.
+            val seen = rowOf[read0.text + "@" + read0.bounds.left]
+            val (inked, look0) = styleMemory.lookOf(pixels, line, read, iconBoxes, speaker)
+            val look = styleMemory.withRowStyle(read0, seen, conversational, speaker, inked, look0)
+            val siblings = if (conversational || speaker) emptyList() else shown.filter { o ->
+                o !== read0 && o !in dialogue && GameLayout.isLabel(o.text) && sameRow(o.bounds, read0.bounds)
+            }.sortedBy { it.bounds.left }.map { it.text }
+            val element = GameElements.toElement(key, inked, look, conversational, windowBounds, packageName, session, kanaVotes, speaker = speaker, row = siblings)
+            roles[element.id] = speaker
+            GameFrameLook.lookOf(pixels, line.bounds)?.let { publishedLooks[key] = line.bounds to it }
+            if (element.style.backdrop != null) {
+                erased[key] = Erased(line, conversational, speaker, panelAround(pixels, line.bounds))
+            } else {
+                erased.remove(key)
+            }
+            return element
+        }
+        // The panel changed under a line that did not: a chat list's
+        // selected row is shaded, and when another row was picked the
+        // patches kept the old shade — a grey block on the white row
+        // left behind, a white one on the row now shaded. Painted again
+        // from the panel as it is now; the translation is unchanged.
+        val settledKeys = update.settled.mapTo(HashSet()) { it.key }
+        val repainted = erased.entries.filter { (key, e) ->
+            // Only while the line itself is still read there: scrolled,
+            // the panel under its old place changes too, and repainting it
+            // there drew patches over the bubbles that had moved in.
+            key !in settledKeys && key in published &&
+                // By place, not words: a published line keeps its first reading, and
+                // the row read again under a new shade read a little differently.
+                // Nor by its exact box: under the new shade the recogniser's
+                // box for 「ゆっくり休んでちょうだい」 began 18 px further left.
+                read.any { covers(it.bounds, e.line.bounds) && abs(it.bounds.top - e.line.bounds.top) <= e.line.bounds.height / 2 } &&
+                repainted(e.panel, panelAround(pixels, e.line.bounds))
+        }.map { (key, e) -> elementOf(key, e.line, e.conversational, e.speaker) }
+        // Every size settling now is seen before any is given out: lines
+        // settle together, and the first set its size before the tallest
+        // of its kind had been measured.
+        update.settled.forEach { styleMemory.steadySize(it.line in speakers, it.line.typeHeight, styleMemory.emOf(it.line)) }
+        val settledElements = update.settled.map { settled ->
+            val element = elementOf(
+                settled.key,
+                settled.line,
+                // A speaker's name is part of the dialogue but not a line
+                // of it: sent with the story as context, 「玄龍門」 came back
+                // as the last speaker's affiliation and its own, two lines.
+                settled.line in dialogue && settled.line !in speakers,
+                settled.line in speakers,
+            )
+            published[settled.key] = element.id
+            settled to element
+        }
+        val upserted = repainted + settledElements.map { it.second }
+        // Every line of the batch at its kind's weight as it stands after
+        // all of them were measured, not as it stood when each was.
+        val weighed = upserted.map { e ->
+            val w = roles[e.id]?.let(styleMemory::weightOf)
+            if (w == null || e.style.strokeWeight == w) e else e.copy(style = e.style.copy(strokeWeight = w))
+        }
+        if (weighed.isNotEmpty()) {
+            val keyOf = published.entries.associate { (k, id) -> id to k }
+            for (e in weighed) keyOf[e.id]?.let { shownElements[it] = e }
+        }
+        return ElementBatch(repainted, settledElements, weighed)
+    }
+
+    /**
+     * Withdraws or shifts, before reading the frame, every published line whose
+     * place now shows something else. Must only be called inside `GameTextSource.lock`.
+     */
+    fun withdrawReplaced(pixels: FramePixels): Withdrawal {
+        // Only lines painted out on a plain panel: over moving art a still
+        // line's place changes under it, and would be withdrawn and drawn
+        // again frame after frame.
+        val changed = publishedLooks.filter { (key, look) ->
+            val painted = erased[key] ?: return@filter false
+            if (painted.line.backdropError > GameTextFilter.MAX_BACKDROP_ERROR) return@filter false
+            val now = GameFrameLook.lookOf(pixels, look.first)
+            now != null && replaced(look.second, now)
+        }.keys.toList()
+        if (changed.isEmpty()) return Withdrawal(emptyList(), emptyList())
+        // Moved, not gone: dragged slowly, a chat's lines shift a little
+        // between pictures, and each was withdrawn — the original showing
+        // — and published again a reading later where it had got to:
+        // translation, original, translation. Where one shift up or down
+        // finds every changed line's look again, they are moved there.
+        // The shift found on the topmost line, checked line by line: one
+        // replaced or gone off the edge does not stop the rest moving.
+        val dy = sharedShift(pixels, publishedLooks, changed)
+        val follows = if (dy == null) emptyList() else changed.filter { foundAt(pixels, publishedLooks, it, dy) }
+        val moved = if (dy != null && follows.isNotEmpty()) {
+            follows.mapNotNull { key ->
+                val (box, _) = publishedLooks[key] ?: return@mapNotNull null
+                val shifted = TextBounds(box.left, box.top + dy, box.right, box.bottom + dy, box.space)
+                val element = shownElements[key] ?: return@mapNotNull null
+                val look = GameFrameLook.lookOf(pixels, shifted) ?: return@mapNotNull null
+                publishedLooks[key] = shifted to look
+                erased[key]?.let { e -> erased[key] = Erased(e.line.copy(bounds = shifted), e.conversational, e.speaker, panelAround(pixels, shifted)) }
+                lines.move(key, shifted)
+                val b0 = element.bounds
+                val next = element.copy(bounds = TextBounds(b0.left, b0.top + dy, b0.right, b0.bottom + dy, b0.space))
+                shownElements[key] = next
+                next
+            }
+        } else {
+            emptyList()
+        }
+        val keys = changed - follows.toSet()
+        lines.forget(keys)
+        keys.forEach { publishedLooks.remove(it); erased.remove(it); shownElements.remove(it) }
+        val removed = keys.mapNotNull { published.remove(it) }
+        return Withdrawal(moved, removed)
+    }
+
+    /** Resets all session state and bumps [session]. Must only be called inside `GameTextSource.lock`. */
     fun clear() {
+        published.clear()
+        erased.clear()
+        publishedLooks.clear()
+        shownElements.clear()
+        lines = StableLines()
         lastLooks = emptyMap()
         artUntil.fill(0L)
+        typedLately = false
+        typingSince = 0L
         otherScript = null
         latinVotes = 0.0
         kanaVotes = 0.0
@@ -345,6 +648,7 @@ class GameSceneSession {
         chatColumns.clear()
         senders.clear()
         speakerSpots = emptyList()
+        session += 1
     }
 
     companion object {
@@ -367,6 +671,12 @@ class GameSceneSession {
 
         const val MAX_SENDERS = 32
 
+        /** How wide each piece of a dialogue line's room is compared for typing, in its type's heights. */
+        const val TYPING_PIECE_OF_HEIGHT = 2
+
+        /** How long readings stay whole while dialogue types out: as long as `StableLines` holds a typing line back. */
+        const val TYPING_WHOLE_MS = 4000L
+
         /** How far before a chat column's edge a message's patch starts. */
         const val COLUMN_START_SLACK_PX = 2
 
@@ -374,6 +684,17 @@ class GameSceneSession {
         fun otherWords(a: String, b: String): Boolean {
             val shared = a.toSet().intersect(b.toSet()).size
             return shared * 2 < minOf(a.toSet().size, b.toSet().size)
+        }
+
+        fun typingRoomOf(line: GameLine, boxLeft: Int?, frameWidth: Int, frameHeight: Int): TextBounds {
+            val b = line.bounds
+            val left = minOf(b.left, boxLeft ?: b.left)
+            return TextBounds(left, b.top, maxOf(b.right, frameWidth - left / 2), (b.bottom + line.typeHeight * 2).coerceAtMost(frameHeight), b.space)
+        }
+
+        fun typingAfterOf(line: GameLine, frameWidth: Int): TextBounds {
+            val b = line.bounds
+            return TextBounds(b.right, b.top, minOf(frameWidth, b.right + line.typeHeight * TYPING_PIECE_OF_HEIGHT), b.bottom, b.space)
         }
     }
 }
