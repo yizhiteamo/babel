@@ -2,7 +2,7 @@
 
 Game mode decides for itself what on a game's screen to translate. Nothing is configured per game or per scene: the decision is made from signals that every game's screen shows. When a scene is misjudged, the fix is a better general rule, checked against every known scene. A per-game exception is never the fix.
 
-The rules live in `:domain` (`com.babel.domain.game`): `GameFrameLook` (frame motion and look grids), `GamePanelSampler` (panel continuity, `backdropError` and erase gradients), `GameLineStyle` and `GameStyleMemory` (ink, stroke weight and steady type sizes), `GameLineRefiner` (post-OCR splitting, icon/tail stripping and re-reads), `GameTextFilter` (verdicts per line), `GameLayout` (layout rules), `StableLines` (stability over time), `GameSceneSession` (scene, script, dialogue, typewriter and withdrawal state) and `GameElements` (`TextElement` normalisation), called from `GameTextSource` (`:platform:game`).
+The rules live in `:domain` (`com.babel.domain.game`): `GameFrameLook` (frame motion and look grids), `GamePanelSampler` (panel continuity, `backdropError` and erase gradients), `GameLineStyle` and `GameStyleMemory` (ink, stroke weight and steady type sizes), `GameLineRefiner` (post-OCR splitting, icon/tail stripping and re-reads), `GameTextFilter` (verdicts per line), `GameLayout` (layout rules), `StableLines` (stability over time), `GameSceneSession` (scene, script, dialogue, typewriter and withdrawal state) and `GameElements` (`TextElement` normalisation), strung together by `GameFrameReader`; `GameTextSource` (`:platform:game`) feeds it frames, recognition and clocks through `GameFramePort`.
 
 ## The rule set
 
