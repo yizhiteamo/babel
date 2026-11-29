@@ -245,19 +245,10 @@ class GameFrameReaderTest {
         assertEquals(listOf<TextSourceEvent>(TextSourceEvent.Cleared(TextSourceType.GAME)), events)
         events.clear()
 
-        // Occluding the old box after clear() withdraws nothing (published/erased looks were cleared).
-        val occludedPanel = frameOf(1280, 720) { x, y ->
-            if (x in 200..420 && y in 520..560) grey(15) else grey(240)
-        }
-        val afterClearWithdraw = reader.withdrawReplaced(
-            FakeFramePort(occludedPanel, sampledGridOf(occludedPanel), 5_800L, 1_800L, { _, _, _, _ -> emptyList() }),
-        )
-        assertTrue(afterClearWithdraw.removed.isEmpty())
-
         // First frame after clear() at t = 6_000 ms:
-        // - re-runs whole-frame OCR (lastGrid and lastWholeAt were reset);
-        // - updates activeAt to 2_200L (offered was cleared);
-        // - holds the line instead of publishing on frame 1 (StableLines/lastLines were reset).
+        // - re-runs whole-frame OCR because lastGrid and lastWholeAt were reset;
+        // - updates activeAt to 2_200L because offered was cleared;
+        // - emits no event yet on this first post-clear reading (descriptive check).
         val postClearPort1 = FakeFramePort(
             pixels = dialoguePanel,
             gridValues = dialogueGrid,
@@ -269,6 +260,17 @@ class GameFrameReaderTest {
         yield()
         assertEquals(1, postClearPort1.recogniseCalls)
         assertEquals(2_200L, reader.activeAt)
+        assertTrue(events.isEmpty())
+
+        // Occluding the old box at t = 6_200 ms withdraws nothing because published/erased looks were cleared.
+        val occludedPanel = frameOf(1280, 720) { x, y ->
+            if (x in 200..420 && y in 520..560) grey(15) else grey(240)
+        }
+        val afterClearWithdraw = reader.withdrawReplaced(
+            FakeFramePort(occludedPanel, sampledGridOf(occludedPanel), 6_200L, 2_300L, { _, _, _, _ -> emptyList() }),
+        )
+        yield()
+        assertTrue(afterClearWithdraw.removed.isEmpty())
         assertTrue(events.isEmpty())
 
         // Second agreeing frame after clear() publishes again under incremented session revision (1).
