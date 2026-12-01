@@ -35,8 +35,16 @@ class GameTextSourceReplayTest {
     fun replay() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val shots = File(context.getExternalFilesDir(null), "game-sample").listFiles()?.sortedBy { it.name }.orEmpty()
+        // With `-e record true`, everything the reader is given is written to
+        // files/game-record/game-sample/ for replaying on the JVM, with each
+        // picture as the device decoded it, losslessly as PNG: a JPEG decodes
+        // differently elsewhere (`docs/systems/game-text.md`).
+        val recordDir = File(context.getExternalFilesDir(null), "game-record/game-sample")
+            .takeIf { InstrumentationRegistry.getArguments().getString("record") == "true" }
+            ?.apply { mkdirs() }
         for (file in shots) {
             val still = BitmapFactory.decodeFile(file.absolutePath) ?: continue
+            val recorder = recordDir?.let { GameFrameRecorder(file.name, still) }
             val served = AtomicInteger()
             val reads = AtomicInteger()
             val done = CompletableDeferred<Unit>()
@@ -56,6 +64,7 @@ class GameTextSourceReplayTest {
                 }
             }
             val source = GameTextSource(frames, BabelLogger.NoOp)
+            recorder?.attach(source)
             source.inspect = { _, _, _, _, _ ->
                 if (reads.incrementAndGet() >= FRAMES) done.complete(Unit)
             }
@@ -76,6 +85,10 @@ class GameTextSourceReplayTest {
                 println("GAMEREPLAY   ${b.left},${b.top},${b.width}x${b.height}\t$look\t${it.text}")
             }
             source.release()
+            if (recorder != null) {
+                recorder.writeTo(File(recordDir, file.name + ".rec"))
+                File(recordDir, file.name + ".png").outputStream().use { still.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            }
             still.recycle()
         }
         println("GAMEREPLAY done")

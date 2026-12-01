@@ -20,6 +20,7 @@ import com.babel.domain.game.GameFrameReader
 import com.babel.domain.game.GameLine
 import com.babel.domain.game.GameLineRefiner.Companion.MIN_PIECE_PX
 import com.babel.domain.game.GamePanelSampler.backdropOf
+import com.babel.domain.game.GameSceneSession
 import com.babel.domain.game.GameTextScanner
 import com.babel.domain.game.RawElement
 import com.babel.domain.game.RawRecognisedLine
@@ -132,7 +133,11 @@ class GameTextSource @Inject constructor(
                 duty.frames.incrementAndGet()
                 duty.captureMs.addAndGet(watchFrom - takenAt)
                 duty.logIfDue()
-                runCatching { reader.withdrawReplaced(portOf(frame)) }
+                runCatching {
+                    val port = tapped(portOf(frame), paired = null)
+                    val withdrawal = reader.withdrawReplaced(port)
+                    tapWithdrawal?.invoke(port, withdrawal)
+                }
                 val small = smallOf(BitmapFramePixels(frame))
                 duty.watchMs.addAndGet(SystemClock.elapsedRealtime() - watchFrom)
                 newest = small
@@ -158,7 +163,7 @@ class GameTextSource @Inject constructor(
             val readFrom = System.currentTimeMillis()
             try {
                 reader.readOne(
-                    portOf(shot.frame), windowBounds, packageName,
+                    tapped(portOf(shot.frame), paired = shot.before != null), windowBounds, packageName,
                     stillOnScreen = { line -> stillBetween(shot.before, shot.small, line.bounds) },
                     stillInPieces = { box, piece -> shot.before?.let { stillPieceByPiece(it, shot.small, box, piece) } },
                     // Taken since: a conversation picked while this one was
@@ -188,6 +193,22 @@ class GameTextSource @Inject constructor(
         set(value) {
             reader.inspect = value
         }
+
+    /**
+     * For tests that record what [GameFrameReader] is given, to replay it on
+     * the JVM (`GameFrameRecorder`, `docs/systems/game-text.md`): wraps each
+     * frame's port before it is handed on. [paired] is whether a reading's
+     * picture had one taken a moment before to compare with, null for the
+     * port of a withdrawal before reading; [activeAt] is the reader's value
+     * as the port is handed on. Never set in the app.
+     */
+    internal var tapPort: ((port: GameFramePort, paired: Boolean?, activeAt: Long) -> GameFramePort)? = null
+
+    /** For the same tests: what each withdrawal before reading returned, with the port it was given. Never set in the app. */
+    internal var tapWithdrawal: ((port: GameFramePort, withdrawal: GameSceneSession.Withdrawal) -> Unit)? = null
+
+    private fun tapped(port: GameFramePort, paired: Boolean?): GameFramePort =
+        tapPort?.invoke(port, paired, reader.activeAt) ?: port
 
     /**
      * What game mode spent in the last minute, logged once a minute: the

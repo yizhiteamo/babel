@@ -114,6 +114,47 @@ adb shell am instrument -w -e class com.babel.platform.game.GameCorpusTest com.b
 adb logcat -d | grep GAMECORPUS
 ```
 
+### Replaying the corpus on the computer
+
+Once ML Kit has read a scene on a device, every rule after recognition lives in `:domain` (`GameFrameReader`) and can be replayed on the JVM without a device or an emulator:
+
+1. **Record on the device** (run `:platform:game`'s test APK only — never `:app:connectedDebugAndroidTest` or a bare `connectedAndroidTest`; see `docs/systems/testing.md`):
+
+   ```
+   ./gradlew :platform:game:assembleDebugAndroidTest
+   adb install -r platform/game/build/outputs/apk/androidTest/debug/game-debug-androidTest.apk
+   adb shell "rm -rf /sdcard/Android/data/com.babel.platform.game.test/files/game-record"
+   adb logcat -G 16M && adb logcat -c
+   adb shell am instrument -w -e record true -e class com.babel.platform.game.GameTextSourceReplayTest com.babel.platform.game.test/androidx.test.runner.AndroidJUnitRunner
+   adb shell "logcat -d -s System.out:I > /sdcard/Android/data/com.babel.platform.game.test/files/game-record/device-replay.log"
+   adb logcat -c
+   adb shell am instrument -w -e record true -e class com.babel.platform.game.GameCorpusTest com.babel.platform.game.test/androidx.test.runner.AndroidJUnitRunner
+   adb shell "logcat -d -s System.out:I > /sdcard/Android/data/com.babel.platform.game.test/files/game-record/device-corpus.log"
+   ```
+
+   `-e record true` wraps each `GameFramePort` in `GameFrameRecorder` and writes plain-text `.rec` files under `files/game-record/` (plus lossless `.png` copies for `game-sample`'s JPEGs so `ImageIO` decodes identical pixels).
+
+2. **Pull the recordings locally** (`material-sample/` is ignored and never committed):
+
+   ```
+   adb pull /sdcard/Android/data/com.babel.platform.game.test/files/game-record/. material-sample/game-record/
+   ```
+
+   Optionally extract the `GAMECORPUS` / `GAMEREPLAY` lines from `device-corpus.log` / `device-replay.log` into `device-corpus.txt` / `device-replay.txt` beside the recordings; when present, the JVM replay asserts byte-for-byte equality with them.
+
+3. **Replay on the JVM**:
+
+   ```
+   ./gradlew :domain:test --tests "com.babel.domain.game.GameCorpusReplayTest"
+   ```
+
+   `GameCorpusReplayTest` decodes each PNG with `ImageIO`, verifies its pixel SHA-256 against the device recording, replays every port through `GameFrameReader`, and writes `material-sample/game-record/jvm-corpus.txt` and `jvm-replay.txt` in the same `GAMECORPUS` / `GAMEREPLAY` format. When `material-sample/game-record/` is absent (such as on CI), both tests skip via `Assume`.
+
+**When to re-record:**
+
+- Re-record on the device whenever the recogniser (ML Kit model/options) or screenshot/capture pipeline (`GameTextSource`) changes, or when a rule change alters which rectangles are passed to `recognise` / `reread` or how many times the clocks are read per port. The replay never guesses a missing lookup: it fails immediately, lists the missing parameters, and prompts to re-record.
+- Rule changes limited to filtering, layout, dialogue selection, or line settling that keep the recognised regions and clock calls unchanged can be verified directly on the computer.
+
 To change a rule:
 
 1. **Add the scene.** Every misjudgment met in play becomes a scene in the corpus, with its expectation, before it is fixed.
