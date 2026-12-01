@@ -29,7 +29,7 @@ tasks.test {
     systemProperty("babel.material", materialPath.get())
     inputs.files(
         materialSample.asFileTree.matching {
-            include("game-record/**/*.rec", "game-record/**/*.png", "game-record/device-*.txt")
+            include("game-record/**/*.rec", "game-record/**/*.png", "game-record/device-*.log")
             include("game-corpus/*.png", "game-corpus/*.expect")
         },
     ).withPropertyName("gameMaterial").withPathSensitivity(PathSensitivity.RELATIVE)

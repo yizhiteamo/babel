@@ -120,4 +120,52 @@ class GameRecordingTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `replay detects activeAt mismatch before a port`() = runBlocking {
+        val dir = createTempDirectory("game-rec-active-at").toFile()
+        try {
+            val png = writeSolidPng(dir, "scene.png", 64, 32, 0xFFEEEEEE.toInt())
+            val decoded = GameReplay.decode(png)
+            val grid = IntArray(GameFrameLook.GRID_COLUMNS * GameFrameLook.GRID_ROWS) { 238 }.joinToString(",")
+            val recFile = File(dir, "active-at.rec")
+            recFile.writeText(
+                listOf(
+                    "BABEL-GAME-RECORD\t1",
+                    "image\tscene\t64\t32\t${decoded.sha256}",
+                    "port\t0\tR\t0\t1000",
+                    "grid\t0\t$grid",
+                    "wall\t0\t5000",
+                    "wall\t0\t5001",
+                    "wall\t0\t5002",
+                    "wall\t0\t5003",
+                    "wall\t0\t5004",
+                    "wall\t0\t5005",
+                    "mono\t0\t1005",
+                    "recognise\t0\t0\t0\t64\t32\t0",
+                    "port\t1\tR\t0\t9999",
+                    "grid\t1\t$grid",
+                    "wall\t1\t5500",
+                    "wall\t1\t5501",
+                    "wall\t1\t5502",
+                    "wall\t1\t5503",
+                    "wall\t1\t5504",
+                    "wall\t1\t5505",
+                    "mono\t1\t1505",
+                    "end",
+                ).joinToString("\n") + "\n",
+                Charsets.UTF_8,
+            )
+            val rec = GameRecording.parse(recFile)
+            val replay = GameReplay(rec, png)
+            assertTrue(replay.pictureMatches)
+            replay.run(GameReplay.newReader(), "test")
+            assertTrue(
+                rec.problems.any { "port 1" in it && "activeAt" in it && "1000" in it && "9999" in it },
+                "expected activeAt mismatch problem, got ${rec.problems}",
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

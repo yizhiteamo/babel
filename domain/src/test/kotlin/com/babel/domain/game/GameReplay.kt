@@ -7,6 +7,8 @@ import com.babel.domain.acquisition.TextSourceEvent
 import com.babel.domain.game.GameFrameLook.smallOf
 import com.babel.domain.game.GameFrameLook.stillBetween
 import com.babel.domain.game.GameFrameLook.stillPieceByPiece
+import java.awt.image.BufferedImage
+import java.awt.image.DataBufferByte
 import java.io.File
 import java.security.MessageDigest
 import javax.imageio.ImageIO
@@ -92,6 +94,12 @@ internal class GameReplay(private val recording: GameRecording, picture: File) {
         // device compared are equal too.
         val small = smallOf(decoded.pixels)
         for (record in recording.ports) {
+            // Only reading ports run sequentially on the consumer coroutine and
+            // read activeAt (for wholeEvery); withdrawal ports may have run
+            // concurrently on the capture coroutine before the prior read finished.
+            if (record.reading && reader.activeAt != record.activeAt) {
+                recording.problems += "port ${record.id}: activeAt is ${reader.activeAt}, recorded ${record.activeAt}"
+            }
             val port = ReplayPort(record)
             if (record.reading) {
                 val before = if (record.paired == true) small else null
@@ -99,6 +107,7 @@ internal class GameReplay(private val recording: GameRecording, picture: File) {
                     port, window, packageName,
                     stillOnScreen = { line -> stillBetween(before, small, line.bounds) },
                     stillInPieces = { box, piece -> before?.let { stillPieceByPiece(it, small, box, piece) } },
+                    // Valid for still scenes only: every frame in a recording is the same picture.
                     unchangedSince = { true },
                 )
             } else {
@@ -123,7 +132,33 @@ internal class GameReplay(private val recording: GameRecording, picture: File) {
             val w = image.width
             val h = image.height
             val data = IntArray(w * h)
-            image.getRGB(0, 0, w, h, data, 0, w)
+            val buffer = image.raster.dataBuffer
+            when {
+                image.type == BufferedImage.TYPE_4BYTE_ABGR && buffer is DataBufferByte && buffer.offset == 0 && buffer.data.size == w * h * 4 -> {
+                    val buf = buffer.data
+                    var j = 0
+                    for (i in data.indices) {
+                        val a = buf[j].toInt() and 0xFF
+                        val b = buf[j + 1].toInt() and 0xFF
+                        val g = buf[j + 2].toInt() and 0xFF
+                        val r = buf[j + 3].toInt() and 0xFF
+                        data[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                        j += 4
+                    }
+                }
+                image.type == BufferedImage.TYPE_3BYTE_BGR && buffer is DataBufferByte && buffer.offset == 0 && buffer.data.size == w * h * 3 -> {
+                    val buf = buffer.data
+                    var j = 0
+                    for (i in data.indices) {
+                        val b = buf[j].toInt() and 0xFF
+                        val g = buf[j + 1].toInt() and 0xFF
+                        val r = buf[j + 2].toInt() and 0xFF
+                        data[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        j += 3
+                    }
+                }
+                else -> image.getRGB(0, 0, w, h, data, 0, w)
+            }
             val digest = MessageDigest.getInstance("SHA-256")
             val bytes = ByteArray(w * 4)
             for (y in 0 until h) {
