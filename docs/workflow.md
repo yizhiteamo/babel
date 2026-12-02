@@ -124,12 +124,12 @@ Gemini 在同一分支**追加**提交回应审查，不要在审查期间 force
 3. 只实现 Issue 范围内的内容；范围外的发现写进 PR 的「后续」。进度和测量写进 PR，不要写进文档。
 4. 提交前本机运行 ./gradlew build，必须通过。Issue 标 needs-device-test 或改动涉及设备行为的，先读 docs/systems/testing.md，再在设备上验证并记录结果。
 5. 按 .github/pull_request_template.md 用 gh pr create 提交 PR，正文写 Closes #<N>，验收条件逐条对照，附测试证据。不要上传游戏或漫画截图，不要贴未脱敏的屏幕文本。
-6. 不要合并 PR，不要推送 main。完成后告诉我 PR 链接。
+6. 不要合并 PR，不要推送 main。完成后按 GEMINI.md 的回复格式回复我。
 ```
 
 审查后修改时：
 
 ```text
 PR #<M> 收到审查意见，请用 `gh pr view <M> --comments` 和 `gh api repos/yizhiteamo/babel/pulls/<M>/comments` 读取全部意见。
-在同一分支追加提交逐条处理阻塞项（不要 force-push），./gradlew build 通过后推送，并在 PR 下回复每条阻塞意见的处理方式。
+在同一分支追加提交逐条处理阻塞项（不要 force-push），./gradlew build 通过后推送，并在 PR 下回复每条阻塞意见的处理方式。完成后按 GEMINI.md 的回复格式回复我。
 ```
