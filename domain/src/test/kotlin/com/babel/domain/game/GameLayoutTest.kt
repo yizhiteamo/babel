@@ -454,4 +454,32 @@ class GameLayoutTest {
         assertFalse(GameLayout.unreadableLabel(line("装備強化", 2599, 1227, 2821, 1283)))
         assertFalse(GameLayout.unreadableLabel(line("基本情報", 1769, 198, 1959, 245)))
     }
+
+    @Test
+    fun `a list section heading far left of a non-sentence entry is not a speaker`() {
+        // Section heading sitting over a list's avatar column (> 2 heights left of the text column).
+        val heading = line("全生徒", 693, 397, 826, 440)
+        val entryName = line("アイリ", 836, 507, 961, 551)
+        val entryLine = line("チョコミントは最高!", 836, 574, 1237, 614)
+        val listLines = listOf(heading, entryName, entryLine)
+
+        assertFalse(heading in GameLayout.dialogue(listLines, places = listOf(entryName.bounds)))
+        assertFalse(heading in GameLayout.speakers(listLines, places = listOf(entryName.bounds)))
+
+        // A speaker name far left of a dialogue sentence (e.g. name tab or dropped opening quote) still counts.
+        val tabSpeaker = line("リオ", 693, 397, 826, 440)
+        val sentence = line("チョコミントは最高!", 836, 507, 1237, 547)
+        val dialogueLines = listOf(tabSpeaker, sentence)
+
+        assertTrue(tabSpeaker in GameLayout.dialogue(dialogueLines))
+        assertTrue(tabSpeaker in GameLayout.speakers(dialogueLines))
+
+        // A speaker name aligned within two heights of a non-sentence short reply still counts.
+        val chatSpeaker = line("リオ", 800, 397, 900, 440)
+        val shortReply = line("はい", 836, 470, 910, 510)
+        val chatLines = listOf(chatSpeaker, shortReply)
+
+        assertTrue(chatSpeaker in GameLayout.dialogue(chatLines, places = listOf(shortReply.bounds)))
+        assertTrue(chatSpeaker in GameLayout.speakers(chatLines, places = listOf(shortReply.bounds)))
+    }
 }

@@ -150,7 +150,7 @@ object GameLineStyle {
         while (x < box.right && !inked(x)) x++
         val start = x
         while (x < box.right && inked(x)) x++
-        if (x == start || x - start > h / 4) return null
+        if (x == start || start - firstInk > 1 || x - start > h / 4) return null
         val end = x
         while (x < box.right && blank(x)) x++
         return if (x - end >= BAR_GAP_PX) x - box.left else null

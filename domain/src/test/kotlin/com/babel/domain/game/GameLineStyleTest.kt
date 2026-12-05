@@ -288,4 +288,23 @@ class GameLineStyleTest {
         assertTrue(GameLineStyle.sameRow(box(10, 20, 60, 60), box(80, 30, 140, 70)))
         assertFalse(GameLineStyle.sameRow(box(10, 20, 60, 60), box(80, 45, 140, 85)))
     }
+
+    @Test
+    fun `bar rejects an anti-aliased glyph vertical stroke followed by a character gap`() {
+        // Anti-aliased right edge of a glyph's vertical stroke followed by an inter-character gap (>= 4 px):
+        // the edge column's own median falls in mid-grey (160) so both stroke (67) and panel (246) stand
+        // >= INK_CONTRAST from it (46 of 50 rows), which fooled the old per-column median bar() into
+        // returning 18; requiring the bar to start at firstInk (<= 1 px) rejects this mid-glyph stroke (#44).
+        val glyphBox = box(20, 10, 140, 60) // h = 50
+        val antiAliasedGlyphStroke = frameOf(160, 80) { x, y ->
+            when {
+                x in 22..25 && y in 20..39 -> grey(67) // 20 of 50 rows: first stroke at firstInk = 22
+                x == 29 && y in 18..40 -> grey(67) // 23 dark rows
+                x == 29 && y in 41..44 -> grey(160) // 4 anti-aliased mid-grey rows -> sorted()[25] = 160
+                x in 38..90 && y in 20..42 -> grey(67) // 8 blank columns 30..37 before next glyph
+                else -> grey(246)
+            }
+        }
+        assertNull(GameLineStyle.bar(antiAliasedGlyphStroke, glyphBox))
+    }
 }
