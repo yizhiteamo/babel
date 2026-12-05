@@ -331,4 +331,48 @@ class GameFrameReaderTest {
         }
         collector.cancel()
     }
+
+    @Test
+    fun `clear drops refiner reread cache so same first reading re-reads after screen switch`() = runTest {
+        val reader = GameFrameReader()
+        val events = mutableListOf<TextSourceEvent>()
+        val collector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            reader.events().collect { events += it }
+        }
+        val firstReadText = "治癒力を955増加。"
+        var rereadAnswer = "治癒力を1955増加。"
+        var rereadCalls = 0
+
+        fun makePort(wallMs: Long, elapsedMs: Long) = FakeFramePort(
+            pixels = dialoguePanel,
+            gridValues = dialogueGrid,
+            wallNowMs = wallMs,
+            elapsedNowMs = elapsedMs,
+            onRecognise = { _, _, _, _ -> listOf(rawLine(firstReadText, dialogueBox)) },
+            onReread = { _, _, _, _, _ ->
+                rereadCalls += 1
+                rereadAnswer
+            },
+        )
+
+        reader.readOne(makePort(5_000L, 1_000L), window, "pkg.game")
+        reader.readOne(makePort(5_500L, 1_500L), window, "pkg.game")
+        yield()
+        assertEquals("治癒力を1955増加。", (events.single() as TextSourceEvent.Upserted).elements.single().text)
+        val callsBeforeClear = rereadCalls
+        events.clear()
+
+        // After clear(), the same coordinates and first-read text must invoke reread again instead of returning stale cache.
+        reader.clear()
+        yield()
+        events.clear()
+
+        rereadAnswer = "治癒力を2955増加。"
+        reader.readOne(makePort(6_000L, 2_000L), window, "pkg.game")
+        reader.readOne(makePort(6_500L, 2_500L), window, "pkg.game")
+        yield()
+        assertTrue(rereadCalls > callsBeforeClear, "expected reread to be called again after clear()")
+        assertEquals("治癒力を2955増加。", (events.single() as TextSourceEvent.Upserted).elements.single().text)
+        collector.cancel()
+    }
 }

@@ -33,11 +33,13 @@ class GameCorpusReplayTest {
     private val records: File? = material?.resolve("game-record")?.takeIf { it.isDirectory }
 
     private data class CorpusSceneResult(
+        val name: String,
         val lines: List<String>,
         val checks: Int,
         val failures: List<String>,
         val problems: List<String>,
         val still: List<String>,
+        val rereadCalls: Int,
     )
 
     private data class SampleSceneResult(
@@ -63,6 +65,7 @@ class GameCorpusReplayTest {
                         val replay = GameReplay(recording, corpus!!.resolve("${recording.name}.png"))
                         if (!replay.pictureMatches) {
                             return@async CorpusSceneResult(
+                                name = recording.name,
                                 lines = emptyList(),
                                 checks = 0,
                                 failures = emptyList(),
@@ -71,6 +74,7 @@ class GameCorpusReplayTest {
                                         "the device recorded ${recording.sha256} (${recording.width}x${recording.height})",
                                 ),
                                 still = emptyList(),
+                                rereadCalls = 0,
                             )
                         }
                         val expect = File(corpus, recording.name + ".expect").takeIf { it.exists() }?.readLines().orEmpty()
@@ -93,7 +97,7 @@ class GameCorpusReplayTest {
                         sceneLines += "GAMECORPUS ${recording.name}: ${published.size} published ($reads reads)"
                         published.forEach { sceneLines += "GAMECORPUS   $it" }
                         lastReading.lines().forEach { sceneLines += "GAMECORPUS read $it" }
-                        CorpusSceneResult(sceneLines, sceneChecks, sceneFailures, sceneProblems, sceneStill)
+                        CorpusSceneResult(recording.name, sceneLines, sceneChecks, sceneFailures, sceneProblems, sceneStill, replay.rereadCalls)
                     }
                 }.awaitAll()
             }
@@ -104,17 +108,19 @@ class GameCorpusReplayTest {
         var checks = 0
         val problems = ArrayList<String>()
         val still = ArrayList<String>()
+        var totalRereads = 0
         for (result in results) {
             out += result.lines
             checks += result.checks
             failures += result.failures
             problems += result.problems
             still += result.still
+            totalRereads += result.rereadCalls
         }
         failures.forEach { out += "GAMECORPUS FAIL $it" }
         out += "GAMECORPUS done: ${checks - failures.size}/$checks"
         write("jvm-corpus.txt", out)
-        println("GAMECORPUS replay: ${recorded.size} scenes, ${ms} ms, ${out.size} lines, ${checks - failures.size}/$checks")
+        println("GAMECORPUS replay: ${recorded.size} scenes, ${ms} ms, ${out.size} lines, ${checks - failures.size}/$checks, rereads=$totalRereads")
         if (still.isNotEmpty()) println("GAMECORPUS replay: withdrawals that returned something on a still screen:\n  " + still.joinToString("\n  "))
         failIfAny(problems)
         compareWithDevice("device-corpus.log", "GAMECORPUS", out)
@@ -171,12 +177,76 @@ class GameCorpusReplayTest {
         compareWithDevice("device-replay.log", "GAMEREPLAY", out)
     }
 
+    @Test
+    fun sequentialCorpus() {
+        val dir = records?.resolve("game-corpus")?.takeIf { it.isDirectory }
+        val corpus = material?.resolve("game-corpus")
+        assumeTrue("no recorded corpus (material-sample/game-record/game-corpus)", dir != null && corpus != null)
+        val recorded = dir!!.listFiles { f -> f.name.endsWith(".rec") }.orEmpty().sortedBy { it.name }
+        assumeTrue("no recorded scenes in $dir", recorded.isNotEmpty())
+
+        // Baseline: each scene replayed in isolation with its own GameFrameReader.
+        val dispatcher = Dispatchers.Default.limitedParallelism(minOf(Runtime.getRuntime().availableProcessors(), 8))
+        val isolated = runBlocking {
+            recorded.map { file ->
+                async(dispatcher) {
+                    val recording = GameRecording.parse(file)
+                    val replay = GameReplay(recording, corpus!!.resolve("${recording.name}.png"))
+                    assertTrue(replay.pictureMatches, "${recording.name}: PNG checksum mismatch")
+                    val (published, reads, lastReading) = replayScene(replay, "corpus")
+                    val lines = buildList {
+                        add("GAMECORPUS ${recording.name}: ${published.size} published ($reads reads)")
+                        published.forEach { add("GAMECORPUS   $it") }
+                        lastReading.lines().forEach { add("GAMECORPUS read $it") }
+                    }
+                    recording.name to lines
+                }
+            }.awaitAll().toMap()
+        }
+
+        // Sequential: one shared GameFrameReader across all scenes, calling clear() between scenes.
+        val sharedReader = GameReplay.newReader()
+        val diffs = ArrayList<String>()
+        val problems = ArrayList<String>()
+        var seqRereads = 0
+        runBlocking {
+            for (file in recorded) {
+                val recording = GameRecording.parse(file)
+                val replay = GameReplay(recording, corpus!!.resolve("${recording.name}.png"))
+                assertTrue(replay.pictureMatches, "${recording.name}: PNG checksum mismatch")
+                val (published, reads, lastReading) = replaySceneWith(sharedReader, replay, "corpus")
+                sharedReader.clear()
+                seqRereads += replay.rereadCalls
+                recording.problems.forEach { problems += "${recording.name}: $it" }
+                val actual = buildList {
+                    add("GAMECORPUS ${recording.name}: ${published.size} published ($reads reads)")
+                    published.forEach { add("GAMECORPUS   $it") }
+                    lastReading.lines().forEach { add("GAMECORPUS read $it") }
+                }
+                val expected = isolated.getValue(recording.name)
+                if (actual != expected) {
+                    val diffLines = actual.indices.union(expected.indices)
+                        .filter { idx -> actual.getOrNull(idx) != expected.getOrNull(idx) }
+                    diffs += "${recording.name}: ${diffLines.size} differing line(s) (actual=${actual.size}, expected=${expected.size})"
+                }
+            }
+        }
+        println("GAMECORPUS sequential: ${recorded.size} scenes, diffs=${diffs.size}, problems=${problems.size}, rereads=$seqRereads")
+        failIfAny(problems)
+        if (diffs.isNotEmpty()) {
+            fail("Sequential replay with shared GameFrameReader differed on ${diffs.size} scene(s):\n  " + diffs.joinToString("\n  "))
+        }
+    }
+
     private data class Scene(val published: List<String>, val reads: Int, val lastReading: String)
 
     // Each scene uses its own single-threaded runBlocking loop so the UNDISPATCHED
     // SharedFlow collector always drains before cancel(), while scenes run in parallel.
     private fun replayScene(replay: GameReplay, packageName: String): Scene = runBlocking {
-        val reader = GameReplay.newReader()
+        replaySceneWith(GameReplay.newReader(), replay, packageName)
+    }
+
+    private suspend fun replaySceneWith(reader: GameFrameReader, replay: GameReplay, packageName: String): Scene = kotlinx.coroutines.coroutineScope {
         var reads = 0
         var last = ""
         reader.inspect = { read, kept, dialogue, speakers, why ->

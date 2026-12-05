@@ -265,7 +265,7 @@ class GameLineRefinerTest {
     }
 
     @Test
-    fun `atTypeChange splits simultaneous size and colour change caches by coordinates and preserves issue 39 status quo`() = runTest {
+    fun `atTypeChange splits simultaneous size and colour change and caches by coordinates and text`() = runTest {
         val refiner = GameLineRefiner()
         val target = box(20, 20, 220, 50) // w = 200, h = 30 (>= 4 * h)
         // Left: 8-px tall blue-grey ink at x in 30 until 100; gap at 100 until 116; right: 14-px tall dark ink at 116 until 200.
@@ -288,21 +288,19 @@ class GameLineRefinerTest {
             "ノーマルスキル" to box(20, 20, 100, 50),
             "決定的な手がかり" to box(116, 20, 220, 50),
         )
-        assertEquals(expected, refiner.atTypeChange(splitFrame, target, fake.callback))
+        assertEquals(expected, refiner.atTypeChange(splitFrame, "ノーマルスキル決定的な手がかり", target, fake.callback))
         assertEquals(
             listOf(RereadCall(20, 20, 100, 50, 1), RereadCall(116, 20, 220, 50, 1)),
             fake.calls,
         )
 
-        // Cache hit on repeated lookup skips invoking reread.
-        assertEquals(expected, refiner.atTypeChange(splitFrame, target, fake.callback))
+        // Cache hit on repeated lookup with the same text skips invoking reread.
+        assertEquals(expected, refiner.atTypeChange(splitFrame, "ノーマルスキル決定的な手がかり", target, fake.callback))
         assertEquals(2, fake.calls.size)
 
-        // Existing #39 behavior: rereads keys only by quantized coordinates ("size@2,2,27,6") and is not invalidated
-        // when the frame's pixels at those coordinates change to a uniform unsplit panel.
+        // Different text at the same coordinates misses cache and inspects the new frame's pixels.
         val blankFrame = frameOf(260, 80) { _, _ -> grey(240) }
-        assertNull(GameLineRefiner().atTypeChange(blankFrame, target, fake.callback))
-        assertEquals(expected, refiner.atTypeChange(blankFrame, target, fake.callback))
+        assertNull(refiner.atTypeChange(blankFrame, "別の画面のラベル", target, fake.callback))
         assertEquals(2, fake.calls.size)
     }
 
@@ -425,10 +423,8 @@ class GameLineRefinerTest {
         assertEquals(28, joined[0].typeHeight)
         assertEquals(1, joinFake.calls.size)
 
-        // Existing #39 behavior: "joined@5,12,40" keys only by coordinates, so different text at the same union box hits cache.
-        val otherA = pieceA.copy(text = "回避値?")
-        val otherB = pieceB.copy(text = "を15.0%増加。")
-        assertEquals("攻撃速度を30.6%増加。", refiner.withSentencePiecesJoined(listOf(otherA, otherB), joinFake.callback)[0].text)
+        // Same pieces at the same union box hit cache without invoking reread again.
+        assertEquals("攻撃速度を30.6%増加。", refiner.withSentencePiecesJoined(listOf(pieceA, pieceB), joinFake.callback)[0].text)
         assertEquals(1, joinFake.calls.size)
 
         // 3. withFiguresReadAgain tries scale = 1 first and stops if improved; otherwise falls back to scale = 2.
@@ -490,5 +486,101 @@ class GameLineRefinerTest {
         assertEquals(4, second.size)
         assertEquals("EXスキル", second.last().text)
         assertEquals(1, fake.calls.size)
+    }
+
+    @Test
+    fun `gap cache key separates screens whose surrounding row labels differ at the same coordinates`() = runTest {
+        val refiner = GameLineRefiner()
+        val rowFrame = frameOf(440, 1000) { x, y ->
+            when {
+                y in 44..51 && x in 24..75 -> grey(40)
+                y in 44..51 && x in 116..172 -> grey(40)
+                else -> grey(240)
+            }
+        }
+        val screen1 = listOf(
+            GameLine("ノーマル", box(20, 40, 80, 60), backdropError = 2.0, typeHeight = 20),
+            GameLine("パッシブ", box(250, 40, 310, 60), backdropError = 2.0, typeHeight = 20),
+            GameLine("サブスキル", box(330, 40, 390, 60), backdropError = 2.0, typeHeight = 20),
+        )
+        val screen2 = listOf(
+            GameLine("攻撃力", box(20, 40, 80, 60), backdropError = 2.0, typeHeight = 20),
+            GameLine("防御力", box(250, 40, 310, 60), backdropError = 2.0, typeHeight = 20),
+            GameLine("治癒力", box(330, 40, 390, 60), backdropError = 2.0, typeHeight = 20),
+        )
+        var answer = "EXスキル"
+        val fake = FakeRereader { answer }
+
+        assertEquals("EXスキル", refiner.withRowGapsRead(rowFrame, screen1, fake.callback).last().text)
+        answer = "会心値"
+        assertEquals("会心値", refiner.withRowGapsRead(rowFrame, screen2, fake.callback).last().text)
+        assertEquals(2, fake.calls.size)
+    }
+
+    @Test
+    fun `joined cache key separates screens whose piece texts differ at the same union box`() = runTest {
+        val refiner = GameLineRefiner()
+        val a1 = GameLine("攻撃速度?", box(40, 100, 160, 132), backdropError = 2.0, typeHeight = 28)
+        val b1 = GameLine("を30.6%増加。", box(164, 100, 320, 132), backdropError = 4.0, typeHeight = 30)
+        val a2 = a1.copy(text = "回避値?")
+        val b2 = b1.copy(text = "を15.0%増加。")
+        var answer = "攻撃速度を30.6%増加。"
+        val fake = FakeRereader { answer }
+
+        assertEquals("攻撃速度を30.6%増加。", refiner.withSentencePiecesJoined(listOf(a1, b1), fake.callback).single().text)
+        answer = "回避値を15.0%増加。"
+        assertEquals("回避値を15.0%増加。", refiner.withSentencePiecesJoined(listOf(a2, b2), fake.callback).single().text)
+        assertEquals(2, fake.calls.size)
+    }
+
+    @Test
+    fun `beside cache key separates screens whose line text differs at the same box`() = runTest {
+        val refiner = GameLineRefiner()
+        val nameBox = box(16, 16, 136, 46)
+        val badgeFrame = frameOf(180, 70) { x, y ->
+            when {
+                x in 16 until 46 && y in 24..35 -> GamePixels.rgb(220, 60, 130)
+                x in 46 until 106 && y in 24..35 && (x % 4) < 2 -> GamePixels.rgb(35, 35, 35)
+                else -> grey(240)
+            }
+        }
+        var besideAnswer = "ハナコ"
+        val fake = FakeRereader { call ->
+            if (call.scale == 2) "44" else besideAnswer
+        }
+
+        assertEquals("ハナコ", refiner.withoutLeadingIcon(badgeFrame, "ワナコ", nameBox, kana = true, reread = fake.callback).first)
+        besideAnswer = "ホシノ"
+        assertEquals("ホシノ", refiner.withoutLeadingIcon(badgeFrame, "マシノ", nameBox, kana = true, reread = fake.callback).first)
+    }
+
+    @Test
+    fun `size cache key separates screens whose line text differs at the same box`() = runTest {
+        val refiner = GameLineRefiner()
+        val target = box(20, 20, 220, 50)
+        val splitFrame = frameOf(260, 80) { x, y ->
+            when {
+                x in 30 until 100 && y in 32..39 -> GamePixels.rgb(60, 100, 170)
+                x in 116 until 200 && y in 26..39 -> GamePixels.rgb(30, 30, 30)
+                else -> grey(240)
+            }
+        }
+        var leftAnswer = "ノーマルスキル"
+        var rightAnswer = "決定的な手がかり"
+        val fake = FakeRereader { call ->
+            if (call.left == 20) leftAnswer else rightAnswer
+        }
+
+        assertEquals(
+            listOf("ノーマルスキル" to box(20, 20, 100, 50), "決定的な手がかり" to box(116, 20, 220, 50)),
+            refiner.atTypeChange(splitFrame, "ノーマルスキル決定的な手がかり", target, fake.callback),
+        )
+        leftAnswer = "サブスキル"
+        rightAnswer = "別のスキル名"
+        assertEquals(
+            listOf("サブスキル" to box(20, 20, 100, 50), "別のスキル名" to box(116, 20, 220, 50)),
+            refiner.atTypeChange(splitFrame, "サブスキル別のスキル名", target, fake.callback),
+        )
+        assertEquals(4, fake.calls.size)
     }
 }

@@ -346,6 +346,7 @@ class GameFrameReader(
             lastWholeAt = 0L
             offered.clear()
             styleMemory.clear()
+            refiner.clear()
         }
         events.emit(TextSourceEvent.Cleared(TextSourceType.GAME))
     }
@@ -377,7 +378,7 @@ class GameFrameReader(
             // and with it a little taller or shorter (「イベント」 in a guide).
             // Nor one with figures: a skill's description sets its numbers in
             // blue and larger, and 「…攻撃速度を30.6%増加…」 was cut before them.
-            line.bounds?.takeIf { line.text.none { c -> c in GameLayout.SENTENCE_MARKS || c.isDigit() } }?.let { refiner.atTypeChange(pixels, it, rereadPart) }
+            line.bounds?.takeIf { line.text.none { c -> c in GameLayout.SENTENCE_MARKS || c.isDigit() } }?.let { refiner.atTypeChange(pixels, line.text, it, rereadPart) }
                 ?: separated(line)
         }.mapNotNull { (text, read) ->
             if (text.isBlank()) return@mapNotNull null

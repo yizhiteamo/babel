@@ -36,6 +36,10 @@ internal class GameReplay(private val recording: GameRecording, picture: File) {
     /** Withdrawals that returned something, by port. Still screens should have none. */
     val nonEmptyWithdrawals = mutableListOf<String>()
 
+    /** Number of `reread` calls made through this replay's ports. */
+    var rereadCalls = 0
+        private set
+
     val pictureMatches: Boolean get() = decoded.sha256 == recording.sha256 &&
         decoded.pixels.width == recording.width && decoded.pixels.height == recording.height
 
@@ -57,8 +61,10 @@ internal class GameReplay(private val recording: GameRecording, picture: File) {
                 is GameRecording.Recognition.Failed -> throw IllegalStateException("${r.exception}: ${r.message}")
             }
 
-        override suspend fun reread(left: Int, top: Int, right: Int, bottom: Int, scale: Int): String? =
-            recording.rereadFor(record.id, GameRecording.RereadKey(GameRecording.AreaKey(left, top, right, bottom), scale))
+        override suspend fun reread(left: Int, top: Int, right: Int, bottom: Int, scale: Int): String? {
+            rereadCalls += 1
+            return recording.rereadFor(record.id, GameRecording.RereadKey(GameRecording.AreaKey(left, top, right, bottom), scale))
+        }
 
         override fun currentTimeMillis(): Long {
             if (wallAt >= record.wall.size) {
