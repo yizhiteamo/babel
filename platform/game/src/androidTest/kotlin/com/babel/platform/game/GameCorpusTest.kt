@@ -42,13 +42,21 @@ class GameCorpusTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val dir = File(context.getExternalFilesDir(null), "game-corpus")
         val scenes = dir.listFiles { f -> f.name.endsWith(".png") }?.sortedBy { it.name }.orEmpty()
+        // With `-e record true`, everything the reader is given is written to
+        // files/game-record/game-corpus/ for replaying on the JVM
+        // (`docs/systems/game-text.md`). What is printed does not change.
+        val recordDir = File(context.getExternalFilesDir(null), "game-record/game-corpus")
+            .takeIf { InstrumentationRegistry.getArguments().getString("record") == "true" }
+            ?.apply { mkdirs() }
         val failures = mutableListOf<String>()
         var checks = 0
         for (file in scenes) {
             val expect = File(dir, file.nameWithoutExtension + ".expect").takeIf { it.exists() }?.readLines().orEmpty()
                 .filter { it.length > 2 && (it[0] == '+' || it[0] == '-') }
             val still = BitmapFactory.decodeFile(file.absolutePath) ?: continue
-            val published = publishedText(still)
+            val recorder = recordDir?.let { GameFrameRecorder(file.nameWithoutExtension, still) }
+            val published = publishedText(still, recorder)
+            recorder?.writeTo(File(recordDir, file.nameWithoutExtension + ".rec"))
             still.recycle()
             for (rule in expect) {
                 checks++
@@ -67,7 +75,7 @@ class GameCorpusTest {
     }
 
     /** What [still], shown as a game window for [FRAMES] completed readings, comes to publish. */
-    private suspend fun publishedText(still: Bitmap): List<String> = kotlinx.coroutines.coroutineScope {
+    private suspend fun publishedText(still: Bitmap, recorder: GameFrameRecorder?): List<String> = kotlinx.coroutines.coroutineScope {
         val served = AtomicInteger()
         val reads = AtomicInteger()
         val done = CompletableDeferred<Unit>()
@@ -84,6 +92,7 @@ class GameCorpusTest {
             }
         }
         val source = GameTextSource(frames, BabelLogger.NoOp)
+        recorder?.attach(source)
         var last = ""
         source.inspect = { read, kept, dialogue, speakers, why ->
             last = read.joinToString(NL) { l ->

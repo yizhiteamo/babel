@@ -114,12 +114,53 @@ adb shell am instrument -w -e class com.babel.platform.game.GameCorpusTest com.b
 adb logcat -d | grep GAMECORPUS
 ```
 
+### Replaying the corpus on the computer
+
+Once ML Kit has read a scene on a device, every rule after recognition lives in `:domain` (`GameFrameReader`) and can be replayed on the JVM without a device or an emulator:
+
+1. **Record on the device** (run `:platform:game`'s test APK only — never `:app:connectedDebugAndroidTest` or a bare `connectedAndroidTest`; see `docs/systems/testing.md`):
+
+   ```
+   ./gradlew :platform:game:assembleDebugAndroidTest
+   adb install -r platform/game/build/outputs/apk/androidTest/debug/game-debug-androidTest.apk
+   adb shell "rm -rf /sdcard/Android/data/com.babel.platform.game.test/files/game-record"
+   adb logcat -G 16M && adb logcat -c
+   adb shell am instrument -w -e record true -e class com.babel.platform.game.GameTextSourceReplayTest com.babel.platform.game.test/androidx.test.runner.AndroidJUnitRunner
+   adb shell "logcat -d -s System.out:I > /sdcard/Android/data/com.babel.platform.game.test/files/game-record/device-replay.log"
+   adb logcat -c
+   adb shell am instrument -w -e record true -e class com.babel.platform.game.GameCorpusTest com.babel.platform.game.test/androidx.test.runner.AndroidJUnitRunner
+   adb shell "logcat -d -s System.out:I > /sdcard/Android/data/com.babel.platform.game.test/files/game-record/device-corpus.log"
+   ```
+
+   `-e record true` wraps each `GameFramePort` in `GameFrameRecorder` and writes plain-text `.rec` files under `files/game-record/` (plus lossless `.png` copies for `game-sample`'s JPEGs so `ImageIO` decodes identical pixels).
+
+2. **Pull the recordings locally** (`material-sample/` is ignored and never committed):
+
+   ```
+   adb pull /sdcard/Android/data/com.babel.platform.game.test/files/game-record/. material-sample/game-record/
+   ```
+
+3. **Replay on the JVM**:
+
+   ```
+   ./gradlew :domain:test --tests "com.babel.domain.game.GameCorpusReplayTest"
+   ```
+
+   `GameCorpusReplayTest` decodes each PNG with `ImageIO`, verifies its pixel SHA-256 against the device recording, replays every port through `GameFrameReader`, writes `material-sample/game-record/jvm-corpus.txt` and `jvm-replay.txt` in the same `GAMECORPUS` / `GAMEREPLAY` format, and compares them byte-for-byte against the `GAMECORPUS` / `GAMEREPLAY` lines read directly from `device-corpus.log` and `device-replay.log` (failing if either log is missing). When `material-sample/game-record/` is absent (such as on CI), both tests skip via `Assume`. (Gradle tracks the default `material-sample/` directory as test inputs; when pointing `-Dbabel.material` at another directory, pass `--rerun-tasks` after changing files there.)
+
+**When changing a rule or re-recording:**
+
+- After changing a rule so that the published output changes, the comparison against `device-corpus.log` / `device-replay.log` will fail — this is expected, and `./gradlew build` will also fail locally while the old device logs are present. Inspect the diff between `jvm-corpus.txt` and the `GAMECORPUS` lines extracted from `device-corpus.log`, along with the trailing `done: X/Y` line, to check whether the rule change behaves as intended.
+- Rule changes always require device verification (`needs-device-test`). Before pushing, re-record on the device and pull `material-sample/game-record/` again so the logs match the new output and `./gradlew build` passes.
+- Re-record on the device whenever the recogniser (ML Kit model/options) or screenshot/capture pipeline (`GameTextSource`) changes, or when a rule change alters which rectangles are passed to `recognise` / `reread` or how many times the clocks are read per port. The replay never guesses a missing lookup: it fails immediately, lists the missing parameters, and prompts to re-record.
+- Rule changes limited to filtering, layout, dialogue selection, or line settling that keep the recognised regions and clock calls unchanged can be iterated on quickly on the computer before verifying and re-recording on a device.
+
 To change a rule:
 
 1. **Add the scene.** Every misjudgment met in play becomes a scene in the corpus, with its expectation, before it is fixed.
 2. **Fix by a general signal.** Find the rule that took the line in (or left it out), and change that rule using a signal every game shows. A game's or a scene's name is never the signal.
-3. **Keep every scene passing.** All scenes must pass, not only the new one.
-4. **Check story frames too.** `GameTextSourceReplayTest` replays the story frames in `material-sample/game/`; text and layout must not change unless the change meant them to.
+3. **Iterate with JVM replay first.** Run `GameCorpusReplayTest` on the computer to check every scene and inspect the diff in `jvm-corpus.txt` / `jvm-replay.txt`.
+4. **Verify and re-record on the device.** Run `GameCorpusTest` and `GameTextSourceReplayTest` on the device (`-e record true`), pull the updated recordings, and confirm all scenes pass and story frames (`material-sample/game/`) did not change unintentionally.
 
 On the phone:
 
