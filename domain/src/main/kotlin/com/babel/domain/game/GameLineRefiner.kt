@@ -49,15 +49,16 @@ data class RawRecognisedLine(
  * conditional re-reading rules for recognised game lines.
  *
  * Stateful caches ([splits], [rereads]) and [iconBoxes] belong to the fixed
- * [GameLineRefiner] instance created by `GameTextSource`: [iconBoxes] is
+ * [GameLineRefiner] instance owned by [GameFrameReader]: [iconBoxes] is
  * cleared per recognised rectangle in [clearIconsIn] at the start of
- * `recognise`, and none of the three is cleared by `GameTextSource.clear()`
- * (preserving the #39 status quo).
+ * `recognise`, and all three collections are cleared by [clear] when
+ * [GameFrameReader.clear] resets the session.
  *
  * **Not thread-safe.** All three collections are read and written outside
- * `GameTextSource.lock` by the single recognition flow (`recognise`), while
- * [iconBoxes] is additionally read inside `GameTextSource.lock` by `readOne`
- * (`GameStyleMemory.lookOf`).
+ * `GameFrameReader.lock` by the single recognition flow (`recognise`), while
+ * [iconBoxes] is additionally read inside `GameFrameReader.lock` by `readOne`
+ * (`GameStyleMemory.lookOf`), and [clear] is called inside
+ * `GameFrameReader.lock`.
  */
 class GameLineRefiner {
 
@@ -73,6 +74,13 @@ class GameLineRefiner {
     /** Icons are those of the area read now; elsewhere the last stand. */
     fun clearIconsIn(left: Int, top: Int, right: Int, bottom: Int) {
         _iconBoxes.removeAll { it.bottom > top && it.top < bottom && it.right > left && it.left < right }
+    }
+
+    /** Clears all cached splits, re-reads, and leading-icon bounds on session reset. */
+    fun clear() {
+        _iconBoxes.clear()
+        splits.clear()
+        rereads.clear()
     }
 
     /** What a line was split into last time, so a still line is not re-read every frame. */
@@ -150,7 +158,8 @@ class GameLineRefiner {
                 if (lines.any { overlaps(it.bounds, extent) }) continue
                 // Read in the ink's extent alone: the whole gap took in the
                 // cards' edges, read as 「1|ノーマルスキル」」.
-                val key = "gap@${extent.left / 8},${t / 8},${extent.right / 8}"
+                val rowLabels = row.joinToString("\u001f") { it.text }
+                val key = "gap@${extent.left / 8},${t / 8},${extent.right / 8}:$rowLabels"
                 val text = rereads[key]?.firstOrNull()?.text
                     ?: GameLayout.withoutStrayStroke((reread(extent.left, t, extent.right, b, 2) ?: "").replace(" ", ""))
                         .trim { !it.isLetterOrDigit() && it !in "(（)）" }
@@ -207,7 +216,7 @@ class GameLineRefiner {
             val box = TextBounds(a.bounds.left, min(a.bounds.top, b.bounds.top), b.bounds.right, max(a.bounds.bottom, b.bounds.bottom), a.bounds.space)
             // Read again whole, larger: cut at a colour change, the pieces'
             // edges were misread — 「を」 as 「年」, 「増加」 as 「曽加」.
-            val key = "joined@${box.left / 8},${box.top / 8},${box.right / 8}"
+            val key = "joined@${box.left / 8},${box.top / 8},${box.right / 8}:${a.text}\u001f${b.text}"
             val again = rereads[key]?.firstOrNull()?.text
                 ?: (reread(box.left, box.top, box.right, box.bottom, 2) ?: "").also { rereads[key] = listOf(GameLine(it, box, 0.0)) }
             val text = again.takeIf { it.length >= (head.length + b.text.trim().length) * 3 / 4 && it.any { c -> c.code >= JAPANESE_FROM } } ?: (head + b.text.trimStart())
@@ -290,7 +299,7 @@ class GameLineRefiner {
             // box, and the name lost its 「ハ」. What is beside the badge is
             // read again on its own.
             if (t[0].code >= JAPANESE_FROM) {
-                val key = "beside@${rest.left / 8},${rest.top / 8},${rest.right / 8}"
+                val key = "beside@${rest.left / 8},${rest.top / 8},${rest.right / 8}:$t"
                 val again = rereads[key]?.firstOrNull()?.text
                     ?: (reread(rest.left, rest.top, rest.right, rest.bottom, 1) ?: "").also { rereads[key] = listOf(GameLine(it, rest, 0.0)) }
                 // Taken only if it gives the letter back: read alone, 「ホシノ」
@@ -428,12 +437,13 @@ class GameLineRefiner {
      */
     suspend fun atTypeChange(
         frame: FramePixels,
+        text: String,
         box: TextBounds,
         reread: suspend (left: Int, top: Int, right: Int, bottom: Int, scale: Int) -> String?,
     ): List<Pair<String, TextBounds>>? {
         val h = box.height
         if (h <= 0 || box.left < 0 || box.top < 0 || box.right > frame.width || box.bottom > frame.height || box.width < h * MIN_SPLIT_ASPECT) return null
-        val key = "size@${box.left / 8},${box.top / 8},${box.right / 8},${box.bottom / 8}"
+        val key = "size@${box.left / 8},${box.top / 8},${box.right / 8},${box.bottom / 8}:$text"
         rereads[key]?.let { cached -> return cached.takeIf { it.size > 1 }?.map { it.text to it.bounds } }
         val w = box.width
         val pixels = IntArray(w * h)

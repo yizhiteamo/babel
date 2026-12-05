@@ -265,7 +265,7 @@ class GameLineRefinerTest {
     }
 
     @Test
-    fun `atTypeChange splits simultaneous size and colour change caches by coordinates and preserves issue 39 status quo`() = runTest {
+    fun `atTypeChange splits simultaneous size and colour change and caches by coordinates and text`() = runTest {
         val refiner = GameLineRefiner()
         val target = box(20, 20, 220, 50) // w = 200, h = 30 (>= 4 * h)
         // Left: 8-px tall blue-grey ink at x in 30 until 100; gap at 100 until 116; right: 14-px tall dark ink at 116 until 200.
@@ -288,21 +288,19 @@ class GameLineRefinerTest {
             "ノーマルスキル" to box(20, 20, 100, 50),
             "決定的な手がかり" to box(116, 20, 220, 50),
         )
-        assertEquals(expected, refiner.atTypeChange(splitFrame, target, fake.callback))
+        assertEquals(expected, refiner.atTypeChange(splitFrame, "ノーマルスキル決定的な手がかり", target, fake.callback))
         assertEquals(
             listOf(RereadCall(20, 20, 100, 50, 1), RereadCall(116, 20, 220, 50, 1)),
             fake.calls,
         )
 
-        // Cache hit on repeated lookup skips invoking reread.
-        assertEquals(expected, refiner.atTypeChange(splitFrame, target, fake.callback))
+        // Cache hit on repeated lookup with the same text skips invoking reread.
+        assertEquals(expected, refiner.atTypeChange(splitFrame, "ノーマルスキル決定的な手がかり", target, fake.callback))
         assertEquals(2, fake.calls.size)
 
-        // Existing #39 behavior: rereads keys only by quantized coordinates ("size@2,2,27,6") and is not invalidated
-        // when the frame's pixels at those coordinates change to a uniform unsplit panel.
+        // Different text at the same coordinates misses cache and inspects the new frame's pixels.
         val blankFrame = frameOf(260, 80) { _, _ -> grey(240) }
-        assertNull(GameLineRefiner().atTypeChange(blankFrame, target, fake.callback))
-        assertEquals(expected, refiner.atTypeChange(blankFrame, target, fake.callback))
+        assertNull(refiner.atTypeChange(blankFrame, "別の画面のラベル", target, fake.callback))
         assertEquals(2, fake.calls.size)
     }
 
@@ -425,10 +423,8 @@ class GameLineRefinerTest {
         assertEquals(28, joined[0].typeHeight)
         assertEquals(1, joinFake.calls.size)
 
-        // Existing #39 behavior: "joined@5,12,40" keys only by coordinates, so different text at the same union box hits cache.
-        val otherA = pieceA.copy(text = "回避値?")
-        val otherB = pieceB.copy(text = "を15.0%増加。")
-        assertEquals("攻撃速度を30.6%増加。", refiner.withSentencePiecesJoined(listOf(otherA, otherB), joinFake.callback)[0].text)
+        // Same pieces at the same union box hit cache without invoking reread again.
+        assertEquals("攻撃速度を30.6%増加。", refiner.withSentencePiecesJoined(listOf(pieceA, pieceB), joinFake.callback)[0].text)
         assertEquals(1, joinFake.calls.size)
 
         // 3. withFiguresReadAgain tries scale = 1 first and stops if improved; otherwise falls back to scale = 2.
@@ -577,13 +573,13 @@ class GameLineRefinerTest {
 
         assertEquals(
             listOf("ノーマルスキル" to box(20, 20, 100, 50), "決定的な手がかり" to box(116, 20, 220, 50)),
-            refiner.atTypeChange(splitFrame, target, fake.callback),
+            refiner.atTypeChange(splitFrame, "ノーマルスキル決定的な手がかり", target, fake.callback),
         )
         leftAnswer = "サブスキル"
         rightAnswer = "別のスキル名"
         assertEquals(
             listOf("サブスキル" to box(20, 20, 100, 50), "別のスキル名" to box(116, 20, 220, 50)),
-            refiner.atTypeChange(splitFrame, target, fake.callback),
+            refiner.atTypeChange(splitFrame, "サブスキル別のスキル名", target, fake.callback),
         )
         assertEquals(4, fake.calls.size)
     }
