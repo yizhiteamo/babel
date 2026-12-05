@@ -256,19 +256,19 @@ class GameLineStyleTest {
         assertNull(GameLineStyle.iconBefore(borderFrame, nameBox, typeHeight = 36))
 
         // bar detects a narrow leading bar (<= h / 4) followed by >= BAR_GAP_PX (4) blank columns
-        // when >= h / 2 pixels in each bar column stand >= INK_CONTRAST from the column's median.
+        // when >= h / 2 pixels in each bar column stand >= INK_CONTRAST from the panel luma.
         val barBox = box(20, 20, 140, 60) // h = 40 -> max bar width 10
         val barFrame = frameOf(160, 80) { x, y ->
             when {
-                x in 22..25 && y in 30..49 -> grey(240) // 20 rows (sorted()[20] = 240, 20 panel rows differ -> 20 * 2 >= 40)
+                x in 22..25 && y in 30..49 -> grey(240) // 20 of 40 rows
                 x in 32..90 && y in 30..44 -> grey(240) // 6 blank columns 26..31 before main text
                 else -> grey(30)
             }
         }
         assertEquals(12, GameLineStyle.bar(barFrame, barBox))
 
-        // Existing behaviour: a flat two-tone bar taller than h / 2 flips the column median to the bar's own luma,
-        // leaving < h / 2 panel pixels differing from it, so inked(x) is false and bar() returns null.
+        // A flat two-tone bar taller than h / 2 is still detected because contrast is measured against
+        // the panel luma before the first inked column rather than the bar column's own median (#44).
         val tallTwoToneBar = frameOf(160, 80) { x, y ->
             when {
                 x in 22..25 && y in 24..55 -> grey(240) // 32 of 40 rows
@@ -276,7 +276,7 @@ class GameLineStyleTest {
                 else -> grey(30)
             }
         }
-        assertNull(GameLineStyle.bar(tallTwoToneBar, barBox))
+        assertEquals(12, GameLineStyle.bar(tallTwoToneBar, barBox))
 
         // Since #43 dropped the unused read: an ink run reaching the frame's right edge returns null instead of throwing.
         val edgeRunFrame = frameOf(140, 80) { x, y ->

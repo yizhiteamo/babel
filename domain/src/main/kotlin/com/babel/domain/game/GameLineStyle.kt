@@ -121,15 +121,30 @@ object GameLineStyle {
     /**
      * How far into [box] a bar at its start reaches with the gap after it, or
      * null: a first run of ink no wider than a quarter of the line's height,
-     * then blank columns.
+     * then blank columns. Contrasts each column against the panel luma sampled
+     * before the first inked column (or just outside [box]), so a flat two-tone
+     * bar taller than half the line's height still counts as ink.
      */
     fun bar(frame: FramePixels, box: TextBounds): Int? {
         val h = box.height
+        if (h <= 0 || box.left < 0 || box.top < 0 || box.right > frame.width || box.bottom > frame.height) return null
         val column = IntArray(h)
-        fun inked(x: Int): Boolean {
+        fun hasInk(x: Int): Boolean {
             frame.getPixels(column, 0, 1, x, box.top, 1, h)
             val middle = column.map { luma(it) }.sorted()[h / 2]
-            return column.count { abs(luma(it) - middle) >= INK_CONTRAST } * 2 >= h
+            return column.count { abs(luma(it) - middle) >= INK_CONTRAST } >= 2
+        }
+        val firstInk = (box.left until box.right).firstOrNull(::hasInk) ?: return null
+        val refX = if (firstInk - box.left >= 2) firstInk - 2 else (box.left - 2).coerceAtLeast(0)
+        frame.getPixels(column, 0, 1, refX, box.top, 1, h)
+        val panelLuma = column.map { luma(it) }.sorted()[h / 2]
+        fun inked(x: Int): Boolean {
+            frame.getPixels(column, 0, 1, x, box.top, 1, h)
+            return column.count { abs(luma(it) - panelLuma) >= INK_CONTRAST } * 2 >= h
+        }
+        fun blank(x: Int): Boolean {
+            frame.getPixels(column, 0, 1, x, box.top, 1, h)
+            return column.none { abs(luma(it) - panelLuma) >= INK_CONTRAST }
         }
         var x = box.left
         while (x < box.right && !inked(x)) x++
@@ -137,7 +152,7 @@ object GameLineStyle {
         while (x < box.right && inked(x)) x++
         if (x == start || x - start > h / 4) return null
         val end = x
-        while (x < box.right && column.let { frame.getPixels(it, 0, 1, x, box.top, 1, h); val m = it.map { p -> luma(p) }.sorted()[h / 2]; it.none { p -> abs(luma(p) - m) >= INK_CONTRAST } }) x++
+        while (x < box.right && blank(x)) x++
         return if (x - end >= BAR_GAP_PX) x - box.left else null
     }
 
