@@ -291,16 +291,24 @@ remote switch is on.**
   `PageContext` (`domain/.../PageContext.kt:34-101`),
   `GameElements.build` (`domain/.../GameElements.kt:54, 56, 74-78`),
   `ChatTranslator` (`data/translation/.../remote/ChatTranslator.kt:70-75, 133-157, 232-245`),
-  `DeepLTranslator` (`data/translation/.../remote/DeepLTranslator.kt:73-135`).
+  `DeepLTranslator` (`data/translation/.../remote/DeepLTranslator.kt:83-89, 142-152`).
 - *Finding:* Every request passes through `RoutingTranslator`, which routes to
   the remote translator only when `settings.usesRemoteTranslation` is true
-  (remote selected *and* configured); `ChatTranslator` re-checks
-  `settings.isConfigured` before sending. When remote is on, `ChatTranslator`
-  sends `PageContext` (recent dialogue lines and agreed renderings, capped at
-  `MAX_LINES = 20` and `MAX_CHARS = 1_200`, cleared on `Revision` change) in a
-  separate labelled system message (`:141-143`), plus `Hints.GAME` (the game's
-  package name), `Hints.SPEAKER`, and `Hints.ROW` (same-row labels for
-  disambiguation). No frames, device identifiers, or user identifiers are sent.
+  (remote selected *and* configured); both `ChatTranslator` and
+  `DeepLTranslator` re-check `settings.isConfigured` before sending.
+  `DefaultTranslationCoordinator` populates `request.context` with `PageContext`
+  (recent dialogue lines and agreed renderings, capped at `MAX_LINES = 20` and
+  `MAX_CHARS = 1_200`, cleared on `Revision` change) plus known speaker names
+  (`:300-306, 351-360`), and with same-row labels (`Hints.ROW`) for label
+  disambiguation (`:702`). When remote is on:
+  - `ChatTranslator` receives `request.context` (sent in a separate labelled
+    system message at `:141-143`), `Hints.GAME` (the game's package name,
+    `:232-236`), `Hints.SPEAKER` (`:237-240`), and `Hints.ROW` (via
+    `request.context`).
+  - `DeepLTranslator` receives `request.context` and forwards it in DeepL API's
+    `context` field (`:151`), and does not send `Hints.GAME` (package name) or
+    `Hints.SPEAKER`.
+  Neither provider receives frames, device identifiers, or user identifiers.
   `DefaultSensitiveContentPolicy` runs at `:207` before `pageContext.note` or
   any translator call.
 - *Guarantee:* ADR 005/010 translation-layer boundary, `RoutingTranslatorTest`,
@@ -330,7 +338,8 @@ remote switch is on.**
   implemented (`DurableTranslationCache.kt:55-61`) and deletes
   `game-labels.json`, but no settings screen or button invokes it today. Cached
   game labels remain on device until evicted past 2,000 entries or until the
-  user clears app data / uninstalls Babel.
+  user clears app data / uninstalls Babel. Whether and how to fix this is left
+  for the user to decide (#56).
 - **Unmasked in-game text input is not distinguishable from game UI.**
   `DefaultSensitiveContentPolicy` (`domain/.../DefaultSensitiveContentPolicy.kt:20-33`)
   still rejects masked password bullets (`isMasked`), 12+ digit sequences
@@ -340,7 +349,8 @@ remote switch is on.**
   (IME) or in-game text box is open. Plain, unmasked text typed by the player
   (such as a player name or in-game chat message) is read as ordinary screen
   text, may be sent to a configured remote provider, and if short enough to
-  qualify as `isLabel` may be cached in `DurableTranslationCache`.
+  qualify as `isLabel` may be cached in `DurableTranslationCache`. Whether and
+  how to fix this is left for the user to decide (#57).
 
 ## Visibility of screen reading
 
