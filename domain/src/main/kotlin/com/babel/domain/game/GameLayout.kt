@@ -685,8 +685,16 @@ object GameLayout {
         val names = lines.filter { line ->
             // No digits: a name has none, and the list's title
             // 「未読メッセージ(337)」 stood over its first entry as a name does.
+            // Over a non-sentence entry (a list item or short reply), a name
+            // sits aligned with the entry's left edge (within two heights);
+            // further out to the left sits a list's section heading over its
+            // avatar column, whereas only a dialogue sentence's name tab or
+            // dropped opening mark starts more than two heights past the name.
             line !in spoken && isLabel(line.text) && line.text.none { it.isDigit() } &&
-                spoken.any { d -> speaksAbove(line.bounds, d.bounds) || speaksOverGap(line, d, lines) }
+                spoken.any { d ->
+                    (speaksAbove(line.bounds, d.bounds) && (isSentence(d.text) || d.bounds.left - line.bounds.left <= line.bounds.height * 2)) ||
+                        speaksOverGap(line, d, lines)
+                }
         }
         // And a title over a name, set on the same left edge: a skill pop-up's
         // 「邪魔よ!」 over 「EXスキル / COST: 2」 over the skill's description.
