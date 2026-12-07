@@ -193,6 +193,165 @@ of each. Untouched for now by the user's decision, until there is use to say
 which matters more: the risk is recorded, the code is not changed, and it must
 be settled before any release (issue #17).
 
+## Review: dynamic capture (V3)
+
+Carried out after game mode became usable (continuous per-window capture,
+on-disk label caching, and dialogue context sent to remote providers).
+
+**Frames stay in memory, are recycled promptly, and are limited to game
+windows.**
+- *Code:* `AccessibilityScreenshotSource.windowFrame` and `toSoftwareBitmap`
+  (`platform/accessibility/.../AccessibilityScreenshotSource.kt:195-231, 266-277`),
+  `BabelAccessibilityService.gameWindow` and `runGameLoop`
+  (`platform/accessibility/.../BabelAccessibilityService.kt:695-723, 755-769`),
+  `GameApps.isGame` (`platform/accessibility/.../GameApps.kt:28-38`),
+  `GameTextSource.read`, `gridOf`, `recogniseRaw`, `reread`, `padded`
+  (`platform/game/.../GameTextSource.kt:105-183, 281-287, 297-310, 327-362`).
+- *Finding:* Unlike manga mode (V2), game mode only captures the active
+  application window when its package declares `CATEGORY_GAME` or
+  `FLAG_IS_GAME`. Each `HardwareBuffer` is copied to a software `Bitmap` and
+  closed in `finally`. `GameTextSource.read` holds at most two full bitmaps at
+  once (`latest` and the frame currently being read), recycles superseded
+  frames immediately (`:152`), recycles the read frame in `finally` (`:177`)
+  and any leftover frame on exit (`:182`), and recycles every temporary crop or
+  scaled bitmap in `finally` or before return. Production code in
+  `:platform:game` and `:domain`'s `game` package has zero `Bitmap.compress`,
+  `MediaStore`, `FileOutputStream`, `writeText`, `writeBytes`, or `File(`
+  calls.
+- *Guarantee:* Module boundary (`:domain` is pure JVM with no Android I/O),
+  `finally` recycling blocks, and `GameApps.isGame` package gating.
+
+**The recording hook and `GameFrameRecorder` cannot activate in the app.**
+- *Code:* `GameTextSource.tapPort` and `tapWithdrawal`
+  (`platform/game/.../GameTextSource.kt:205-211`), `GameFrameRecorder`
+  (`platform/game/src/androidTest/.../GameFrameRecorder.kt:46-58`),
+  `GameCorpusTest` (`platform/game/src/androidTest/.../GameCorpusTest.kt:48-59`),
+  `GameTextSourceReplayTest`
+  (`platform/game/src/androidTest/.../GameTextSourceReplayTest.kt:42-47, 88-91`),
+  `.gitignore:21, 33, 43`.
+- *Finding:* `tapPort` and `tapWithdrawal` are `internal var` properties on
+  `GameTextSource`, default to `null`, and are not part of the `GameTextScanner`
+  interface. Neither `:app` nor any production source file references them.
+  `GameFrameRecorder` exists only in `:platform:game`'s `androidTest` source
+  set and is enabled only when instrumentation tests receive `-e record true`.
+  Pulled recordings and local logs live under `/material-sample/`, which is
+  excluded by `.gitignore:21` (along with `/models/` at `:33` and
+  `/docs/testing/local-device-notes.md` at `:43`), so they never enter the
+  repository.
+- *Guarantee:* Kotlin `internal` visibility, `androidTest` source-set isolation
+  (not packaged in app APKs), and `.gitignore`.
+
+**In-memory caches in `GameLineRefiner` and `GameFrameReader` are bounded and
+cleared on game switch or stop.**
+- *Code:* `GameLineRefiner` (`domain/.../GameLineRefiner.kt:69, 75-100, 606-607`),
+  `GameFrameReader` (`domain/.../GameFrameReader.kt:111-120, 261-264, 341-350`),
+  `GameTextSource.read` and `clear` (`platform/game/.../GameTextSource.kt:94-97, 289-291`),
+  `BabelAccessibilityService.standDownGamePath`
+  (`platform/accessibility/.../BabelAccessibilityService.kt:700, 705, 745-750`).
+- *Finding:* `GameLineRefiner` caches leading-icon bounds (`_iconBoxes`,
+  cleared per recognised rectangle), colour-split results (`splits`, LRU-capped
+  at `SPLIT_CACHE = 64`), and re-read results (`rereads`, LRU-capped at
+  `REREAD_CACHE = 512`, whose keys include first-read text since #39).
+  `GameFrameReader` holds the last frame's luma grid (`lastGrid`), last
+  recognised lines (`lastLines`), `GameStyleMemory`, `GameSceneSession`, and
+  `offered` (a `HashMap<String, Long>` of recently offered line strings pruned
+  by `OFFERED_KEPT_MS = 30_000L` TTL on each read; no separate entry-count cap
+  within the 30 s window). All of these are cleared by `GameFrameReader.clear()`
+  whenever the foreground game changes (`GameTextSource.read:94-97`) or when
+  leaving a game / turning game mode off
+  (`BabelAccessibilityService.standDownGamePath:745-750`).
+- *Guarantee:* `LinkedHashMap` LRU caps (`64`, `512`), 30 s TTL pruning on
+  `offered`, and unit/replay tests (`GameFrameReaderTest`,
+  `GameLineRefinerTest`, `GameCorpusReplayTest.sequentialCorpus`).
+
+**`DurableTranslationCache` persists short game labels only, excluded from
+backups.**
+- *Code:* `DurableTranslationCache`
+  (`data/translation/.../DurableTranslationCache.kt:29-61, 76-106`),
+  `TranslationModule.kt:94` (`File(context.noBackupFilesDir, "game-labels.json")`),
+  `GameElements.build` (`domain/.../GameElements.kt:60`),
+  `DefaultTranslationCoordinator.kt:207, 568-569, 715`.
+- *Finding:* Only elements with `durableLabel == true` reach `putDurable`, and
+  only `GameElements.build` sets it (`GameLayout.isLabel(line.text)` — short
+  names and interface labels, never dialogue sentences and never other apps'
+  text). `DefaultSensitiveContentPolicy.isTranslatable` runs first (`:207`), so
+  rejected text never reaches the cache. Each entry stores normalized source
+  text, language tags, provider id, schema version, and translation; the file
+  sits in `noBackupFilesDir` (excluded from Android Auto Backup) and is capped
+  at `DEFAULT_MAX_DURABLE = 2000` entries with FIFO eviction.
+- *Guarantee:* `TextElement.durableLabel` defaulting to `false`, policy check
+  before cache write, `noBackupFilesDir` storage path, and
+  `DurableTranslationCacheTest`.
+
+**Dialogue context and game metadata leave the device only when the ADR 010
+remote switch is on.**
+- *Code:* `RoutingTranslator` (`domain/.../RoutingTranslator.kt:46, 50, 57-58`),
+  `DefaultTranslationCoordinator`
+  (`domain/.../DefaultTranslationCoordinator.kt:207, 300-309, 351-360, 702, 766-770`),
+  `PageContext` (`domain/.../PageContext.kt:34-101`),
+  `GameElements.build` (`domain/.../GameElements.kt:54, 56, 74-78`),
+  `ChatTranslator` (`data/translation/.../remote/ChatTranslator.kt:70-75, 133-157, 232-245`),
+  `DeepLTranslator` (`data/translation/.../remote/DeepLTranslator.kt:83-89, 142-152`).
+- *Finding:* Every request passes through `RoutingTranslator`, which routes to
+  the remote translator only when `settings.usesRemoteTranslation` is true
+  (remote selected *and* configured); both `ChatTranslator` and
+  `DeepLTranslator` re-check `settings.isConfigured` before sending.
+  `DefaultTranslationCoordinator` populates `request.context` with `PageContext`
+  (recent dialogue lines and agreed renderings, capped at `MAX_LINES = 20` and
+  `MAX_CHARS = 1_200`, cleared on `Revision` change) plus known speaker names
+  (`:300-306, 351-360`), and with same-row labels (`Hints.ROW`) for label
+  disambiguation (`:702`). When remote is on:
+  - `ChatTranslator` receives `request.context` (sent in a separate labelled
+    system message at `:141-143`), `Hints.GAME` (the game's package name,
+    `:232-236`), `Hints.SPEAKER` (`:237-240`), and `Hints.ROW` (via
+    `request.context`).
+  - `DeepLTranslator` receives `request.context` and forwards it in DeepL API's
+    `context` field (`:151`), and does not send `Hints.GAME` (package name) or
+    `Hints.SPEAKER`.
+  Neither provider receives frames, device identifiers, or user identifiers.
+  `DefaultSensitiveContentPolicy` runs at `:207` before `pageContext.note` or
+  any translator call.
+- *Guarantee:* ADR 005/010 translation-layer boundary, `RoutingTranslatorTest`,
+  and `DefaultTranslationCoordinatorTest`.
+
+**App logs pass text through `Redact`; raw text appears only in test outputs.**
+- *Code:* `GameTextSource.kt:240`, `GameFrameReader.kt:243, 272, 279, 285, 288-295, 304, 309, 332, 337, 415`,
+  `MlKitTranslator.kt:90`, `ChatTranslator.kt:83, 104, 110, 113`,
+  `DeepLTranslator.kt:103, 124, 129, 132`; test outputs in
+  `GameCorpusTest.kt:68-73` (`GAMECORPUS`),
+  `GameTextSourceReplayTest.kt:78-86, 94` (`GAMEREPLAY`), and
+  `GameCorpusReplayTest.kt:122, 169, 290-293` (`jvm-corpus.txt`,
+  `jvm-replay.txt`).
+- *Finding:* Across all production log calls in `:platform:game`,
+  `:data:translation`, and `:domain`'s `game` package, the single call that
+  touches recognised text (`GameFrameReader.kt:288-295`) wraps it in
+  `Redact.text(...)`; all others log counts, coordinates, dimensions, timings,
+  rule labels, element ids, HTTP status codes, or exception class names only.
+  Unredacted `GAMECORPUS` / `GAMEREPLAY` lines and `jvm-*.txt` files exist only
+  in `androidTest` / `test` code and local gitignored `/material-sample/`.
+- *Guarantee:* `Redact` usage in production code, `test` / `androidTest`
+  source-set isolation, and `.gitignore:21`.
+
+### Known, unfixed (V3)
+
+- **No in-app control clears `DurableTranslationCache`.** `clear()` is
+  implemented (`DurableTranslationCache.kt:55-61`) and deletes
+  `game-labels.json`, but no settings screen or button invokes it today. Cached
+  game labels remain on device until evicted past 2,000 entries or until the
+  user clears app data / uninstalls Babel. Whether and how to fix this is left
+  for the user to decide (#56).
+- **Unmasked in-game text input is not distinguishable from game UI.**
+  `DefaultSensitiveContentPolicy` (`domain/.../DefaultSensitiveContentPolicy.kt:20-33`)
+  still rejects masked password bullets (`isMasked`), 12+ digit sequences
+  (`isLongDigitSequence`), and URLs/file paths (`isAddress`) on the game OCR
+  path. However, OCR elements always have `isProtected = false`, and
+  `BabelAccessibilityService.gameWindow` does not pause when a soft keyboard
+  (IME) or in-game text box is open. Plain, unmasked text typed by the player
+  (such as a player name or in-game chat message) is read as ordinary screen
+  text, may be sent to a configured remote provider, and if short enough to
+  qualify as `isLabel` may be cached in `DurableTranslationCache`. Whether and
+  how to fix this is left for the user to decide (#57).
+
 ## Visibility of screen reading
 
 MediaProjection used to make screen reading visible whether anyone wanted it or
